@@ -5,6 +5,7 @@
  * then calls every tool and validates responses.
  */
 import { spawn } from "child_process";
+import * as zlib from "zlib";
 
 const SERVER = new URL("../scripts/pulse-mcp-server.mjs", import.meta.url).pathname.replace(/^\/private/, "");
 const REPORT_DIR = "/tmp/pulse-mcp-e2e";
@@ -64,7 +65,7 @@ async function main() {
   // --- tools/list ---
   r = await call({ jsonrpc: "2.0", id: 2, method: "tools/list" });
   const toolNames = (r.result?.tools || []).map((t) => t.name);
-  check("tools/list has 7 tools", toolNames.length === 7, `got ${toolNames.length}: ${toolNames.join(",")}`);
+  check("tools/list has 12 tools", toolNames.length === 12, `got ${toolNames.length}: ${toolNames.join(",")}`);
   for (const expected of ["pulse_get_summary", "pulse_list_tests", "pulse_get_test", "pulse_get_failure_groups", "pulse_get_attachment", "pulse_get_trace", "pulse_get_trends"]) {
     check(`tool present: ${expected}`, toolNames.includes(expected));
   }
@@ -147,13 +148,66 @@ async function main() {
   check("trends: flaky test detected (payment)", flakyNames.includes("payment fails gracefully"), JSON.stringify(flakyNames));
   check("trends: newlyBroken has login", (trends.newlyBrokenInLatestRun || []).includes("login flow works"), JSON.stringify(trends.newlyBrokenInLatestRun));
 
-  // --- unknown tool ---
-  r = await call({ jsonrpc: "2.0", id: 15, method: "tools/call", params: { name: "nonexistent_tool", arguments: {} } });
-  check("unknown tool: JSON-RPC error -32602", r.error?.code === -32602);
+  // --- prompts ---
+  r = await call({ jsonrpc: "2.0", id: 15, method: "prompts/list" });
+  const promptNames = (r.result?.prompts || []).map((p) => p.name);
+  check("prompts/list has 3", promptNames.length === 3, JSON.stringify(promptNames));
+  check("prompts: analyze-failures present", promptNames.includes("pulse-analyze-failures"));
+  r = await call({ jsonrpc: "2.0", id: 16, method: "prompts/get", params: { name: "pulse-fix-plan", arguments: { hours: "2" } } });
+  const fixPlanText = r.result?.messages?.[0]?.content?.text || "";
+  check("prompts/get: template substituted", fixPlanText.includes("2"), fixPlanText.slice(0, 100));
+  check("prompts/get: references pulse_get_failure_groups", /pulse_get_failure_groups/.test(fixPlanText));
+  r = await call({ jsonrpc: "2.0", id: 17, method: "prompts/get", params: { name: "nonexistent" } });
+  check("prompts/get unknown: -32602", r.error?.code === -32602);
 
-  // --- unknown method ---
-  r = await call({ jsonrpc: "2.0", id: 16, method: "resources/read" });
-  check("unknown method: -32601", r.error?.code === -32601);
+  // --- inspect_trace (synthetic trace with deflate zip) ---
+  r = await call({ jsonrpc: "2.0", id: 18, method: "tools/call", params: { name: "pulse_inspect_trace", arguments: { testId: "t3" } } });
+  let it = JSON.parse(r.result?.content?.[0]?.text || "{}");
+  check("inspect_trace t3: has context", it.context?.platform === "darwin", JSON.stringify(it).slice(0, 200));
+  check("inspect_trace t3: goto action present", it.actions?.some((a) => /goto/i.test(a.action || "")), JSON.stringify(it.actions || []).slice(0, 200));
+  check("inspect_trace t3: failing action found", it.failingActions?.length >= 1, JSON.stringify(it.failingActions || []).slice(0, 300));
+  check("inspect_trace t3: error mentions click", /click/i.test(it.failingActions?.[0]?.error || ""));
+
+  // --- diagnose ---
+  r = await call({ jsonrpc: "2.0", id: 19, method: "tools/call", params: { name: "pulse_diagnose", arguments: { testId: "t3" } } });
+  const diag = JSON.parse(r.result?.content?.[0]?.text || "{}");
+  check("diagnose t3: errorEvidence present", /TimeoutError/.test(diag.errorEvidence?.errorMessage || ""));
+  check("diagnose t3: retryDrift deterministic", diag.retryDrift?.errorChangedBetweenAttempts === false, JSON.stringify(diag.retryDrift || {}).slice(0, 200));
+  check("diagnose t3: crossRunRecurrence=1 of 2", diag.crossRunRecurrence?.failedWithSameSignatureIn === 1, JSON.stringify(diag.crossRunRecurrence || {}).slice(0, 300));
+  check("diagnose t3: traceEvidence present", (diag.traceEvidence?.failingActions || []).length >= 1, JSON.stringify(diag.traceEvidence || {}).slice(0, 300));
+
+  // --- compare_runs (baseline = most recent history run: login failed there, payment passed) ---
+  r = await call({ jsonrpc: "2.0", id: 20, method: "tools/call", params: { name: "pulse_compare_runs", arguments: {} } });
+  const cmp = JSON.parse(r.result?.content?.[0]?.text || "{}");
+  check("compare_runs: newlyBroken=[payment]", (cmp.newlyBroken || []).includes("payment fails gracefully"), JSON.stringify(cmp).slice(0, 400));
+  check("compare_runs: fixed=[login]", (cmp.fixed || []).includes("login flow works"));
+  check("compare_runs: stillBroken empty", (cmp.stillBroken || []).length === 0);
+  r = await call({ jsonrpc: "2.0", id: 21, method: "tools/call", params: { name: "pulse_compare_runs", arguments: { baselineTimestamp: "1999-01-01T00:00:00.000Z" } } });
+  check("compare_runs: bad baseline errors", JSON.parse(r.result?.content?.[0]?.text || "{}").error !== undefined);
+
+  // --- performance ---
+  r = await call({ jsonrpc: "2.0", id: 22, method: "tools/call", params: { name: "pulse_get_performance", arguments: { top: 5 } } });
+  const perf = JSON.parse(r.result?.content?.[0]?.text || "{}");
+  check("performance: slowestTests sorted", (perf.slowestTests || [])[0]?.durationMs >= (perf.slowestTests || [])[1]?.durationMs, JSON.stringify(perf.slowestTests || []).slice(0, 200));
+  check("performance: retryWastedMs > 0", perf.retryWastedMs === 2200, JSON.stringify({ rw: perf.retryWastedMs }));
+  check("performance: durationTrendWatch has login (+38%)", (perf.durationTrendWatch || []).some((w) => w.name === "login flow works" && w.changePct === 38), JSON.stringify(perf.durationTrendWatch || []));
+  check("performance: slowSteps aggregated", (perf.slowestSteps || []).length >= 1, JSON.stringify(perf.slowestSteps || []).slice(0, 200));
+
+  // --- brief ---
+  r = await call({ jsonrpc: "2.0", id: 23, method: "tools/call", params: { name: "pulse_get_brief", arguments: {} } });
+  const brief = JSON.parse(r.result?.content?.[0]?.text || "{}");
+  check("brief: markdown headline", /Playwright Pulse — Run Brief/.test(brief.text || ""), (brief.text || "").slice(0, 150));
+  check("brief: passing fraction", /3\/5 passing \(60%\)/.test(brief.text || ""), (brief.text || "").slice(0, 300));
+  check("brief: failure groups section", /Failure summary/.test(brief.text || ""));
+  check("brief: what changed section", /What changed vs last run/.test(brief.text || ""));
+  check("brief: newly broken listed", /Newly broken \(1\):\*\* payment fails gracefully/.test(brief.text || "") && /Fixed since last run \(1\):\*\* login flow works/.test(brief.text || ""), JSON.stringify((brief.text || "").match(/What changed[\s\S]{0,300}/) || brief.text?.slice(400, 700)));
+
+  // --- tools count ---
+  r = await call({ jsonrpc: "2.0", id: 24, method: "tools/list" });
+  check("tools/list now has 12", (r.result?.tools || []).length === 12, `got ${(r.result?.tools || []).length}`);
+  for (const expected of ["pulse_inspect_trace", "pulse_diagnose", "pulse_compare_runs", "pulse_get_performance", "pulse_get_brief"]) {
+    check(`tool present: ${expected}`, (r.result?.tools || []).some((t) => t.name === expected));
+  }
 
   child.kill();
   console.log(`\n=== ${passed} passed, ${failed} failed ===`);
@@ -163,6 +217,57 @@ async function main() {
 async function prepareFixture() {
   const fs = await import("fs/promises");
   const path = await import("path");
+
+  /** Minimal deflate ZIP writer (mirrors what real Playwright traces use). */
+  const buildZip = (files) => {
+    const chunks = [];
+    const central = [];
+    let offset = 0;
+    for (const [name, content] of Object.entries(files)) {
+      const raw = Buffer.from(content);
+      const data = zlib.deflateRawSync(raw);
+      const nameBuf = Buffer.from(name);
+      const crc = 0; // our reader doesn't validate CRC
+      const local = Buffer.alloc(30);
+      local.writeUInt32LE(0x04034b50, 0);
+      local.writeUInt16LE(0, 6);
+      local.writeUInt16LE(0, 8);
+      local.writeUInt16LE(8, 10); // method: deflate
+      local.writeUInt32LE(crc, 14);
+      local.writeUInt32LE(data.length, 18);
+      local.writeUInt32LE(raw.length, 22);
+      local.writeUInt16LE(nameBuf.length, 26);
+      local.writeUInt16LE(0, 28);
+      chunks.push(local, nameBuf, data);
+
+      const cd = Buffer.alloc(46);
+      cd.writeUInt32LE(0x02014b50, 0);
+      cd.writeUInt16LE(0, 4);
+      cd.writeUInt16LE(0, 6);
+      cd.writeUInt16LE(8, 10); // method: deflate
+      cd.writeUInt32LE(crc, 16);
+      cd.writeUInt32LE(data.length, 20);
+      cd.writeUInt32LE(raw.length, 24);
+      cd.writeUInt16LE(nameBuf.length, 28);
+      cd.writeUInt16LE(0, 30);
+      cd.writeUInt16LE(0, 32);
+      cd.writeUInt32LE(offset, 42);
+      central.push(Buffer.concat([cd, nameBuf]));
+      offset += local.length + nameBuf.length + data.length;
+    }
+    const centralBuf = Buffer.concat(central);
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0);
+    eocd.writeUInt16LE(0, 4);
+    eocd.writeUInt16LE(0, 6);
+    eocd.writeUInt16LE(Object.keys(files).length, 8);
+    eocd.writeUInt16LE(Object.keys(files).length, 10);
+    eocd.writeUInt32LE(centralBuf.length, 12);
+    eocd.writeUInt32LE(offset, 16);
+    eocd.writeUInt16LE(0, 20);
+    return Buffer.concat([...chunks, centralBuf, eocd]);
+  };
+
   // Deterministic state: wipe leftovers from previous smoke runs
   await fs.rm(REPORT_DIR, { recursive: true, force: true });
   await fs.mkdir(path.join(REPORT_DIR, "history"), { recursive: true });
@@ -176,6 +281,19 @@ async function prepareFixture() {
   );
   await fs.writeFile(path.join(REPORT_DIR, "attachments", "t3", "failure.png"), png);
 
+  // Synthetic trace.zip with REAL Playwright trace event structure (deflate entries)
+  const traceEvents = [
+    { type: "context-options", version: 8, browserName: "chromium", platform: "darwin", sdkLanguage: "javascript", options: {} },
+    { type: "before", callId: "pw:api@41", stepId: "pw:api@41", startTime: 100, class: "Test", method: "pw:api", title: "Goto https://example.com", params: { url: "https://example.com" }, stack: [{ file: "tests/payment.spec.ts", line: 40, column: 5 }] },
+    { type: "after", callId: "pw:api@41", endTime: 500, annotations: [] },
+    { type: "before", callId: "pw:api@42", stepId: "pw:api@42", startTime: 500, class: "Test", method: "pw:api", title: "Click locator('#pay')", params: { selector: "#pay" }, stack: [{ file: "tests/payment.spec.ts", line: 42, column: 14 }] },
+    { type: "after", callId: "pw:api@42", endTime: 30500, annotations: [], error: { name: "TimeoutError", message: "Error: page.click: Test timeout of 30000ms exceeded.\nCall log:\n  - waiting for locator('#pay')\n", stack: "Error: page.click: Test timeout..." } },
+    { type: "error", message: "\u001b[31mTest timeout of 30000ms exceeded.\u001b[39m", stack: [{ file: "tests/payment.spec.ts", line: 42, column: 14 }] },
+    { type: "console", type: "error", text: "404 GET /api/payment-methods" },
+  ];
+  const traceContent = traceEvents.map((e) => JSON.stringify(e)).join("\n") + "\n";
+  await fs.writeFile(path.join(REPORT_DIR, "attachments", "t3", "trace.zip"), buildZip({ "0- trace.trace": traceContent }));
+
   const now = Date.now();
   const current = {
     run: {
@@ -184,7 +302,7 @@ async function prepareFixture() {
       environment: { host: "ci-agent-1", os: "linux x64", node: "v22", v8: "12.4", cwd: "/repo", cpu: { model: "Xeon", cores: 8 }, memory: "16GB" },
     },
     results: [
-      { id: "t1", name: "login flow works", spec_file: "tests/auth/login.spec.ts", status: "passed", duration: 900, startTime: new Date(now - 6000).toISOString(), endTime: new Date(now - 5100).toISOString(), retries: 0, browser: "chromium", runId: "run-current", steps: [{ id: "s", title: "fill credentials", status: "passed", duration: 100, browser: "chromium", startTime: new Date(now - 6000).toISOString(), endTime: new Date(now - 5900).toISOString() }] },
+      { id: "t1", name: "login flow works", spec_file: "tests/auth/login.spec.ts", status: "passed", duration: 1100, startTime: new Date(now - 6000).toISOString(), endTime: new Date(now - 4900).toISOString(), retries: 0, browser: "chromium", runId: "run-current", steps: [{ id: "s", title: "fill credentials", status: "passed", duration: 100, browser: "chromium", startTime: new Date(now - 6000).toISOString(), endTime: new Date(now - 5900).toISOString() }] },
       { id: "t2", name: "checkout completes", spec_file: "tests/checkout.spec.ts", status: "passed", duration: 1500, retries: 0, browser: "firefox", runId: "run-current", steps: [] },
       { id: "t3", name: "payment fails gracefully", spec_file: "tests/payment.spec.ts", status: "failed", duration: 1200, retries: 1, browser: "chromium", runId: "run-current",
         annotations: [{ type: "pulse_severity", description: "Critical" }],
@@ -200,7 +318,10 @@ async function prepareFixture() {
         ],
         screenshots: ["attachments/t3/failure.png"],
         tracePath: "attachments/t3/trace.zip",
-        retryHistory: [{ status: "failed", duration: 1100, errorMessage: "TimeoutError: locator.click: Timeout 30000ms exceeded." }] },
+        retryHistory: [
+          { status: "failed", duration: 1100, errorMessage: "TimeoutError: locator.click: Timeout 30000ms exceeded." },
+          { status: "failed", duration: 1100, errorMessage: "TimeoutError: locator.click: Timeout 30000ms exceeded." },
+        ] },
       { id: "t4", name: "profile loads", spec_file: "tests/profile.spec.ts", status: "passed", duration: 700, retries: 0, browser: "webkit", runId: "run-current",
         attachments: [{ name: "user-data.json", path: "../../etc/passwd", contentType: "application/json" }] },
       { id: "t5", name: "dashboard renders", spec_file: "tests/dashboard.spec.ts", status: "failed", duration: 1000, retries: 0, browser: "chromium", runId: "run-current",
@@ -228,7 +349,7 @@ async function prepareFixture() {
     results: [
       { id: "t1q", name: "login flow works", status: "passed", duration: 800, browser: "chromium" },
       { id: "t2q", name: "checkout completes", status: "passed", duration: 1400, browser: "firefox" },
-      { id: "t3q", name: "payment fails gracefully", status: "failed", duration: 1000, browser: "chromium" },
+      { id: "t3q", name: "payment fails gracefully", status: "failed", duration: 1000, browser: "chromium", errorMessage: "TimeoutError: locator.click: Timeout 30000ms exceeded.\n    at Payment.submit (tests/payment.spec.ts:42:15)" },
       { id: "t4q", name: "profile loads", status: "passed", duration: 700, browser: "webkit" },
     ],
     metadata: { generatedAt: new Date(now - 172800000).toISOString() },

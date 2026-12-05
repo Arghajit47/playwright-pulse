@@ -180,23 +180,40 @@ Omit `--outputDir` to auto-detect from your `playwright.config.ts` (or set the `
 
 ### 2. Available tools
 
-| Tool                     | What it does                                                                                     |
-|--------------------------|--------------------------------------------------------------------------------------------------|
-| `pulse_get_summary`      | Run totals, pass rate, duration, browsers, environments — start here                              |
-| `pulse_list_tests`       | Compact test list; filter by status / file / name / browser, paginated                            |
-| `pulse_get_test`         | Full detail for one test: error, stack, code snippet, step timeline, stdout/stderr, retry history |
-| `pulse_get_failure_groups` | Clusters failures by normalized error signature — "12 failures = 3 unique root causes"           |
-| `pulse_get_attachment`   | Lists screenshots/videos/traces with paths; can return the screenshot image itself                 |
-| `pulse_get_trace`        | Playwright trace path + the `npx playwright show-trace` command to open it                         |
-| `pulse_get_trends`      | Pass-rate history, consistently flaky tests, tests newly broken in the latest run                  |
+| Tool                       | What it does                                                                                          |
+|----------------------------|--------------------------------------------------------------------------------------------------------|
+| `pulse_get_summary`        | Run totals, pass rate, duration, browsers, environments — start here                                    |
+| `pulse_list_tests`         | Compact test list; filter by status / file / name / browser, paginated                                 |
+| `pulse_get_test`           | Full detail for one test: error, stack, code snippet, step timeline, stdout/stderr, retry history      |
+| `pulse_get_failure_groups` | Clusters failures by normalized error signature — "12 failures = 3 unique root causes"                  |
+| `pulse_get_attachment`     | Lists screenshots/videos/traces with paths; can return the screenshot image itself                     |
+| `pulse_get_trace`          | Playwright trace path + the `npx playwright show-trace` command to open it                              |
+| `pulse_get_trends`         | Pass-rate history, consistently flaky tests, tests newly broken in the latest run                       |
+| `pulse_inspect_trace`      | **Reads inside the trace.zip**: full action timeline with selectors, durations, source lines, and the failing action's error — no other reporter does this for agents |
+| `pulse_diagnose`           | One-call triage: error evidence + retry-drift (flake indicator) + cross-run recurrence + trace evidence  |
+| `pulse_compare_runs`       | What changed vs the last run: newly broken / fixed / still broken                                       |
+| `pulse_get_performance`    | Slowest tests & steps, CI time wasted on retries, per-test duration trend ("login got 38% slower")      |
+| `pulse_get_brief`          | Ready-to-paste markdown standup brief of the run, for Slack/email                                       |
 
-### 3. Typical agent flow
+### 3. One-click prompts
+
+MCP clients (Claude Desktop, Cursor) can invoke curated workflows directly:
+
+- **pulse-analyze-failures** — summary → failure groups → diagnose biggest group → recommended fixes
+- **pulse-standup-brief** — one call, paste the output into Slack
+- **pulse-fix-plan** — prioritized fix plan ordered by impact (count × recurrence)
+
+### 4. Typical agent flow
 
 ```
 pulse_get_summary  →  pulse_get_failure_groups  →  pulse_get_test  →  pulse_get_attachment (includeImage)  →  pulse_get_trends
 ```
 
 The server is **read-only**, reads the report fresh on every call (picks up CI re-runs), and sandboxes all file access to the report directory. Large screenshots are auto-compressed before being returned as image content blocks.
+
+### 5. After every report generation
+
+The generate commands now print a ready-to-paste `mcpServers` config snippet with your resolved output directory, so wiring an agent to your report is a copy-paste.
 
 ## 📧 Send Report to Mail
 

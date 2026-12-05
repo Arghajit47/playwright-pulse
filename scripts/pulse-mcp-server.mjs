@@ -24,6 +24,7 @@
 import * as fs from "fs/promises";
 import * as path from "path";
 import * as readline from "readline";
+import * as zlib from "zlib";
 import { getReporterConfig } from "./config-reader.mjs";
 
 const SERVER_NAME = "playwright-pulse-mcp";
@@ -202,6 +203,162 @@ function stepsTimeline(t, maxSteps = MAX_STEPS) {
   };
   walk(t.steps, 0);
   return rows;
+}
+
+// ============================================================
+// History runs (shared by trends / compare / diagnose / performance)
+// ============================================================
+
+async function loadHistoryRuns(dir, maxRuns = 15) {
+  const historyDir = path.join(dir, HISTORY_SUBDIR);
+  let timestamps = [];
+  try {
+    timestamps = (await fs.readdir(historyDir))
+      .filter((f) => f.startsWith(HISTORY_FILE_PREFIX) && f.endsWith(".json"))
+      .map((f) => parseInt(f.slice(HISTORY_FILE_PREFIX.length, -5), 10))
+      .filter((ts) => !isNaN(ts))
+      .sort((a, b) => a - b);
+  } catch {
+    return [];
+  }
+  const runs = [];
+  for (const ts of timestamps.slice(-maxRuns)) {
+    try {
+      const data = JSON.parse(
+        await fs.readFile(path.join(historyDir, `${HISTORY_FILE_PREFIX}${ts}.json`), "utf-8")
+      );
+      const run = data.run || {};
+      runs.push({
+        timestamp: run.timestamp ?? new Date(ts).toISOString(),
+        durationMs: run.duration,
+        totalTests: run.totalTests ?? (data.results || []).length,
+        passed: run.passed,
+        failed: run.failed,
+        skipped: run.skipped,
+        flaky: run.flaky ?? 0,
+        statusByName: new Map((data.results || []).map((t) => [t.name, t])),
+      });
+    } catch (e) {
+      debug(`skipping history file ${ts}: ${e.message}`);
+    }
+  }
+  return runs; // oldest first
+}
+
+// ============================================================
+// Trace inspection (hand-rolled ZIP reader — zero deps)
+// ============================================================
+
+const ANSI_RE = /\u001b\[[0-9;]*m/g;
+const stripAnsi = (s) => String(s).replace(ANSI_RE, "");
+
+/** Parse a zip buffer into Map<entryName, Buffer>. Supports stored + deflate. */
+function readZip(buf) {
+  let eocd = -1;
+  for (let i = buf.length - 22; i >= 0; i--) {
+    if (buf[i] === 0x50 && buf[i + 1] === 0x4b && buf[i + 2] === 0x05 && buf[i + 3] === 0x06) {
+      eocd = i;
+      break;
+    }
+  }
+  if (eocd < 0) throw new Error("not a valid zip archive (missing end-of-central-directory)");
+  const entryCount = buf.readUInt16LE(eocd + 10);
+  let off = buf.readUInt32LE(eocd + 16);
+  const files = new Map();
+  for (let n = 0; n < entryCount && off + 46 <= buf.length; n++) {
+    if (buf.readUInt32LE(off) !== 0x02014b50) break;
+    const method = buf.readUInt16LE(off + 10);
+    const compSize = buf.readUInt32LE(off + 20);
+    const nameLen = buf.readUInt16LE(off + 28);
+    const extraLen = buf.readUInt16LE(off + 30);
+    const commentLen = buf.readUInt16LE(off + 32);
+    const localOff = buf.readUInt32LE(off + 42);
+    const name = buf.toString("utf8", off + 46, off + 46 + nameLen);
+    const lNameLen = buf.readUInt16LE(localOff + 26);
+    const lExtraLen = buf.readUInt16LE(localOff + 28);
+    const dataStart = localOff + 30 + lNameLen + lExtraLen;
+    const data = buf.subarray(dataStart, dataStart + compSize);
+    files.set(name, method === 8 ? zlib.inflateRawSync(data) : Buffer.from(data));
+    off += 46 + nameLen + extraLen + commentLen;
+  }
+  if (files.size === 0) throw new Error("zip archive contains no entries");
+  return files;
+}
+
+/** Read all *.trace shards from a Playwright trace.zip, merged as one event list. */
+async function loadTraceEvents(dir, tracePath) {
+  const abs = await safeResolve(dir, tracePath);
+  if (!(await fileIfExists(abs))) return null;
+  const buf = await fs.readFile(abs);
+  let files;
+  try {
+    files = readZip(buf);
+  } catch (e) {
+    throw new Error(`trace at ${tracePath} could not be parsed: ${e.message}`);
+  }
+  const traceNames = [...files.keys()].filter((n) => n.endsWith(".trace")).sort();
+  if (traceNames.length === 0) throw new Error("trace.zip contains no .trace event files");
+  const events = [];
+  for (const n of traceNames) {
+    for (const line of files.get(n).toString("utf8").split("\n")) {
+      const t = line.trim();
+      if (!t) continue;
+      try {
+        events.push(JSON.parse(t));
+      } catch {
+        // skip malformed lines defensively
+      }
+    }
+  }
+  return events;
+}
+
+/** Turn raw trace events into an agent-friendly action timeline. */
+function summarizeTrace(events, maxActions = 30) {
+  const before = new Map();
+  const actions = [];
+  const testErrors = [];
+  const consoleAndStdio = [];
+  let context = {};
+  for (const e of events) {
+    if (e.type === "before") {
+      before.set(e.callId, e);
+    } else if (e.type === "after" && before.has(e.callId)) {
+      const b = before.get(e.callId);
+      const isAction =
+        b.method === "pw:api" || !!(b.params && (b.params.selector || b.params.url));
+      if (isAction) {
+        actions.push({
+          action: b.title || (b.params?.url ? `Goto ${b.params.url}` : b.method),
+          selector: b.params?.selector,
+          url: b.params?.url,
+          durationMs:
+            e.endTime != null && b.startTime != null ? Math.round(e.endTime - b.startTime) : undefined,
+          source: b.stack?.[0] ? `${b.stack[0].file}:${b.stack[0].line}` : undefined,
+          ...(e.error ? { error: trunc(stripAnsi(e.error.message), 400) } : {}),
+        });
+      }
+    } else if (e.type === "error") {
+      testErrors.push(stripAnsi(e.message));
+    } else if (e.type === "console" || e.type === "stdio") {
+      const txt = stripAnsi(e.text || e.message || "");
+      if (txt) consoleAndStdio.push({ kind: e.type, text: trunc(txt, 200) });
+    } else if (e.type === "context-options") {
+      context = {
+        browser: e.browserName || undefined,
+        platform: e.platform,
+        sdk: e.sdkLanguage,
+      };
+    }
+  }
+  return {
+    context,
+    actionCount: actions.length,
+    actions: actions.slice(0, maxActions),
+    failingActions: actions.filter((a) => a.error).slice(0, 5),
+    testErrors: [...new Set(testErrors)].slice(0, 5).map((m) => trunc(m, 500)),
+    consoleAndStdio: consoleAndStdio.slice(-10),
+  };
 }
 
 // ============================================================
@@ -553,42 +710,18 @@ async function toolGetTrends(args) {
   const { dir, report } = await readReport();
   const runs = Math.min(Math.max(parseInt(args?.runs, 10) || 10, 1), 15);
 
-  const historyDir = path.join(dir, HISTORY_SUBDIR);
-  let files = [];
-  try {
-    files = (await fs.readdir(historyDir))
-      .filter((f) => f.startsWith(HISTORY_FILE_PREFIX) && f.endsWith(".json"))
-      .map((f) => parseInt(f.slice(HISTORY_FILE_PREFIX.length, -5), 10))
-      .filter((ts) => !isNaN(ts))
-      .sort((a, b) => a - b);
-  } catch {}
+  const perRun = (await loadHistoryRuns(dir, runs)).map((r) => ({
+    ...r,
+    statusByName: new Map(
+      [...r.statusByName].map(([name, t]) => [name, effectiveStatus(t)])
+    ),
+  }));
 
-  if (files.length === 0) {
+  if (perRun.length === 0) {
     return {
       historyRuns: 0,
       hint: "No history found. Run 'npx generate-report' (or generate-trend) after a test run to archive it for trend analysis.",
     };
-  }
-
-  const perRun = []; // newest last
-  for (const ts of files.slice(-runs)) {
-    try {
-      const data = JSON.parse(
-        await fs.readFile(path.join(historyDir, `${HISTORY_FILE_PREFIX}${ts}.json`), "utf-8")
-      );
-      const run = data.run || {};
-      perRun.push({
-        timestamp: run.timestamp ?? new Date(ts).toISOString(),
-        totalTests: run.totalTests ?? (data.results || []).length,
-        passed: run.passed,
-        failed: run.failed,
-        skipped: run.skipped,
-        flaky: run.flaky ?? 0,
-        statusByName: new Map((data.results || []).map((t) => [t.name, effectiveStatus(t)])),
-      });
-    } catch (e) {
-      debug(`skipping history file ${ts}: ${e.message}`);
-    }
   }
 
   const runSummaries = perRun.map((r) => ({
@@ -641,6 +774,305 @@ async function toolGetTrends(args) {
     hint: newlyBroken.length
       ? "Some tests newly broke in the latest run — prime candidates for triage."
       : undefined,
+  };
+}
+
+// ============================================================
+// Phase 2 tools: deep-dive, comparison, performance, brief
+// ============================================================
+
+async function toolInspectTrace(args) {
+  const { dir, report } = await readReport();
+  const test = findTest(report, args || {});
+  if (!test) {
+    return {
+      error: `No test matched id=${args?.testId ?? "?"} name=${args?.testName ?? "?"}. Use pulse_list_tests to find IDs.`,
+    };
+  }
+  if (!test.tracePath) {
+    return { error: `Test "${test.name}" has no trace. Enable Playwright tracing (use: { trace: 'on-first-retry' }) to record one.` };
+  }
+  let events;
+  try {
+    events = await loadTraceEvents(dir, test.tracePath);
+  } catch (e) {
+    return { error: e.message };
+  }
+  if (!events) {
+    return { error: `Trace file not found on disk at ${test.tracePath}.` };
+  }
+  const summary = summarizeTrace(events);
+  return {
+    test: { id: test.id, name: test.name, status: effectiveStatus(test) },
+    tracePath: test.tracePath,
+    howToOpen: "npx playwright show-trace <path>",
+    ...summary,
+    hint: summary.failingActions.length
+      ? "The failing actions above are extracted from inside the trace — selector, duration, source line, and error. Combine with pulse_get_test for the report-side view."
+      : "No failing action found in trace. Inspect the action timeline for slow steps.",
+  };
+}
+
+async function toolDiagnose(args) {
+  const { dir, report } = await readReport();
+  const test = findTest(report, args || {});
+  if (!test) {
+    return {
+      error: `No test matched id=${args?.testId ?? "?"} name=${args?.testName ?? "?"}. Use pulse_list_tests to find IDs.`,
+    };
+  }
+  const status = effectiveStatus(test);
+  const out = {
+    test: { id: test.id, name: test.name, file: test.spec_file, status },
+    severity: severityOf(test),
+  };
+
+  // 1. Report-side error evidence
+  out.errorEvidence = {
+    errorMessage: trunc(test.errorMessage, MAX_ERROR_CHARS),
+    stackTrace: trunc(test.stackTrace, 500),
+    codeSnippet: trunc(test.codeSnippet ?? test.snippet, 500),
+    failingStep:
+      (test.steps || [])
+        .filter((s) => s.status === "failed" || s.errorMessage)
+        .map((s) => ({
+          title: s.title,
+          durationMs: s.duration,
+          error: trunc(s.errorMessage, 300),
+        }))[0] ?? null,
+  };
+
+  // 2. Retry drift: did the error change across attempts?
+  const retries = test.retryHistory || [];
+  if (retries.length > 1) {
+    const sigs = retries.map((r) => normalizeSignature(r.errorMessage));
+    const drift = sigs.some((s) => s !== sigs[0]);
+    out.retryDrift = {
+      attempts: retries.length,
+      errorChangedBetweenAttempts: drift,
+      errors: [...new Set(sigs)].slice(0, 3),
+      hint: drift
+        ? "Error signature changed across retries — classic flake / race condition indicator."
+        : "Same error on every attempt — deterministic failure.",
+    };
+  }
+
+  // 3. Cross-run recurrence: how often has this signature appeared in history?
+  const sig = normalizeSignature(test.errorMessage);
+  const history = await loadHistoryRuns(dir);
+  const recurrence = [];
+  for (const h of history) {
+    const t = h.statusByName.get(test.name);
+    if (t && effectiveStatus(t) === "failed" && normalizeSignature(t.errorMessage) === sig) {
+      recurrence.push(h.timestamp);
+    }
+  }
+  if (history.length > 0) {
+    out.crossRunRecurrence = {
+      signature: sig,
+      failedWithSameSignatureIn: recurrence.length,
+      ofHistoryRuns: history.length,
+      timestamps: recurrence.slice(-3),
+      hint:
+        recurrence.length >= 2
+          ? `Recurring failure — appeared in ${recurrence.length} of the last ${history.length} runs.`
+          : "First appearance of this failure signature.",
+    };
+  }
+
+  // 4. Trace evidence (if a trace exists)
+  if (test.tracePath) {
+    try {
+      const events = await loadTraceEvents(dir, test.tracePath);
+      if (events) {
+        const trace = summarizeTrace(events, 15);
+        out.traceEvidence = {
+          failingActions: trace.failingActions,
+          testErrors: trace.testErrors,
+          consoleAndStdio: trace.consoleAndStdio,
+        };
+      }
+    } catch (e) {
+      out.traceEvidence = { unavailable: trunc(e.message, 200) };
+    }
+  }
+
+  out.hint =
+    status === "failed"
+      ? "Evidence assembled from report, retries, history, and trace. Recommend a fix and reference the source line."
+      : "Test is not failed; evidence below is informational.";
+
+  return out;
+}
+
+async function toolCompareRuns(args) {
+  const { dir, report } = await readReport();
+
+  // Baseline: specified history timestamp, else the most recent history run
+  let baseline = null;
+  const history = await loadHistoryRuns(dir);
+  if (args?.baselineTimestamp) {
+    baseline = history.find((h) => h.timestamp === args.baselineTimestamp) ?? null;
+  } else {
+    baseline = history[history.length - 1] ?? null;
+  }
+  if (!baseline) {
+    return {
+      error: "No baseline run available. Ensure history exists (run generate-trend after a test run), or pass baselineTimestamp.",
+    };
+  }
+
+  const currentNames = new Map(report.results.map((t) => [t.name, effectiveStatus(t)]));
+  const newlyBroken = [];
+  const fixed = [];
+  const stillBroken = [];
+  const statusChanged = [];
+
+  for (const [name, cur] of currentNames) {
+    const prev = baseline.statusByName.get(name)
+      ? effectiveStatus(baseline.statusByName.get(name))
+      : null;
+    if (!prev) continue;
+    if (cur === "failed" && prev !== "failed") newlyBroken.push(name);
+    else if (cur !== "failed" && prev === "failed") fixed.push(name);
+    else if (cur === "failed" && prev === "failed") stillBroken.push(name);
+    else if (cur !== prev) statusChanged.push({ name, from: prev, to: cur });
+  }
+
+  return {
+    currentRun: report.run?.timestamp,
+    baselineRun: baseline.timestamp,
+    newlyBroken,
+    fixed,
+    stillBroken,
+    otherStatusChanges: statusChanged,
+    hint: newlyBroken.length
+      ? `${newlyBroken.length} test(s) newly broke since the baseline — prime regression suspects.`
+      : "No newly broken tests vs the baseline run.",
+  };
+}
+
+async function toolGetPerformance(args) {
+  const { dir, report } = await readReport();
+  const top = Math.min(Math.max(parseInt(args?.top, 10) || 10, 1), 25);
+  const results = report.results;
+
+  const slowest = [...results]
+    .sort((a, b) => (b.duration ?? 0) - (a.duration ?? 0))
+    .slice(0, top)
+    .map((t) => ({
+      name: t.name,
+      durationMs: t.duration,
+      status: effectiveStatus(t),
+      retries: t.retries,
+    }));
+
+  const totalRunMs = results.reduce((s, t) => s + (t.duration ?? 0), 0);
+  const retryWasteMs = results.reduce((s, t) => {
+    const wasted = (t.retryHistory || []).reduce((r, rh) => r + (rh.duration ?? 0), 0);
+    return s + wasted;
+  }, 0);
+
+  // Step-level slow spots across the run
+  const stepAgg = new Map();
+  const walkSteps = (steps) => {
+    for (const s of steps || []) {
+      const key = s.title;
+      const cur = stepAgg.get(key) || { totalMs: 0, count: 0, maxMs: 0 };
+      cur.totalMs += s.duration ?? 0;
+      cur.count += 1;
+      cur.maxMs = Math.max(cur.maxMs, s.duration ?? 0);
+      stepAgg.set(key, cur);
+      if (s.steps) walkSteps(s.steps);
+    }
+  };
+  for (const t of results) walkSteps(t.steps);
+  const slowSteps = [...stepAgg.entries()]
+    .map(([title, a]) => ({ step: title, ...a, avgMs: Math.round(a.totalMs / a.count) }))
+    .sort((x, y) => y.totalMs - x.totalMs)
+    .slice(0, top);
+
+  // Per-test duration trend vs history
+  const history = await loadHistoryRuns(dir, 10);
+  const trendWatch = [];
+  if (history.length >= 2) {
+    const prev = history[history.length - 1];
+    for (const t of results) {
+      const before = prev.statusByName.get(t.name);
+      const beforeMs = before?.duration ?? null;
+      if (beforeMs && t.duration && beforeMs > 0) {
+        const changePct = Math.round(((t.duration - beforeMs) / beforeMs) * 100);
+        if (Math.abs(changePct) >= 25) {
+          trendWatch.push({ name: t.name, previousMs: beforeMs, currentMs: t.duration, changePct });
+        }
+      }
+    }
+    trendWatch.sort((a, b) => Math.abs(b.changePct) - Math.abs(a.changePct));
+  }
+
+  return {
+    totalTestTimeMs: totalRunMs,
+    avgTestMs: results.length ? Math.round(totalRunMs / results.length) : 0,
+    retryWastedMs: retryWasteMs,
+    slowestTests: slowest,
+    slowestSteps: slowSteps,
+    durationTrendWatch: trendWatch.slice(0, top),
+    hint:
+      retryWasteMs > 60000
+        ? `Retries burned over a minute of CI time — see slowestTests and retryWastedMs.`
+        : undefined,
+  };
+}
+
+async function toolGetBrief(args) {
+  const { dir, report } = await readReport();
+  const results = report.results;
+  const counts = { passed: 0, failed: 0, skipped: 0, flaky: 0 };
+  for (const t of results) counts[effectiveStatus(t)] = (counts[effectiveStatus(t)] || 0) + 1;
+  const total = results.length;
+  const passRate = total ? Math.round(((counts.passed + counts.flaky) / total) * 1000) / 10 : 0;
+
+  const lines = [];
+  lines.push(`# Playwright Pulse — Run Brief`);
+  lines.push(`**${new Date(report.run?.timestamp || Date.now()).toLocaleString()}**`);
+  lines.push("");
+  lines.push(`**Result:** ${counts.passed + counts.flaky}/${total} passing (${passRate}%)`);
+  lines.push(`${counts.passed} passed · ${counts.failed} failed · ${counts.skipped} skipped · ${counts.flaky} flaky`);
+  lines.push(`Duration: ${fmtDuration(report.run?.duration)}`);
+  lines.push("");
+  if (counts.failed > 0) {
+    const groups = await toolGetFailureGroups({});
+    lines.push(`## Failure summary`);
+    lines.push(`${groups.totalFailures} failure(s) across ${groups.uniqueCauses} unique root cause(s):`);
+    for (const g of groups.groups.slice(0, 5)) {
+      lines.push(`- \`${g.signature}\` — ${g.count} test(s): ${g.testIds.slice(0, 4).join(", ")}${g.count > 4 ? ", …" : ""}`);
+    }
+    lines.push("");
+    // Newly broken for the "what changed" section
+    const cmp = await toolCompareRuns({});
+    if (cmp && !cmp.error) {
+      lines.push(`## What changed vs last run`);
+      if (cmp.newlyBroken.length) {
+        lines.push(`**Newly broken (${cmp.newlyBroken.length}):** ${cmp.newlyBroken.slice(0, 6).join(", ")}`);
+      }
+      if (cmp.fixed.length) {
+        lines.push(`**Fixed since last run (${cmp.fixed.length}):** ${cmp.fixed.slice(0, 6).join(", ")}`);
+      }
+      if (cmp.stillBroken.length) {
+        lines.push(`**Still broken (${cmp.stillBroken.length}):** ${cmp.stillBroken.slice(0, 6).join(", ")}`);
+      }
+      lines.push("");
+    }
+  }
+  lines.push(`## Suggested next steps`);
+  lines.push(counts.failed
+    ? `1. Triage the top failure group above (pulse_get_test on any listed id for full detail)\n2. Use pulse_diagnose on the largest group's first test for retry/history/trace evidence\n3. Re-run with \`npx playwright test <file> --grep "<name>"\` to reproduce locally`
+    : `1. All green — consider archiving this run (generate-trend) and keeping an eye on durationTrendWatch via pulse_get_performance`);
+
+  return {
+    format: "markdown",
+    text: lines.join("\n"),
+    hint: "Ready to paste into Slack/email. Data is compacted for human reading; use the raw tools for deeper detail.",
   };
 }
 
@@ -739,6 +1171,67 @@ const TOOLS = [
     },
     handler: toolGetTrends,
   },
+  {
+    name: "pulse_inspect_trace",
+    description:
+      "Open the Playwright trace.zip for a test and extract the action timeline from INSIDE the trace — every action (goto, click, fill…) with selector, duration, source line, and the failing action's full error. No other reporter reads inside traces for agents.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        testId: { type: "string", description: "Test id from pulse_list_tests" },
+        testName: { type: "string", description: "Exact or unique-substring test name" },
+      },
+      additionalProperties: false,
+    },
+    handler: toolInspectTrace,
+  },
+  {
+    name: "pulse_diagnose",
+    description:
+      "One-call triage package for a failed test: report error evidence, whether the error drifted across retries (flake indicator), how often this failure signature recurred across history runs, and trace evidence — everything an agent needs to recommend a fix.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        testId: { type: "string", description: "Test id from pulse_list_tests" },
+        testName: { type: "string", description: "Exact or unique-substring test name" },
+      },
+      additionalProperties: false,
+    },
+    handler: toolDiagnose,
+  },
+  {
+    name: "pulse_compare_runs",
+    description:
+      "What changed since the last run: newly broken tests, tests fixed since the baseline, still-broken list, and other status changes. Baseline defaults to the most recent history run; pass baselineTimestamp to compare against any earlier run.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        baselineTimestamp: { type: "string", description: "History run timestamp to compare against (default: most recent)" },
+      },
+      additionalProperties: false,
+    },
+    handler: toolCompareRuns,
+  },
+  {
+    name: "pulse_get_performance",
+    description:
+      "Performance lens on the run: slowest tests, slowest aggregated steps, CI time wasted on retries, and per-test duration trend vs the previous run (e.g. 'login got 67% slower').",
+    inputSchema: {
+      type: "object",
+      properties: {
+        top: { type: "number", description: "How many entries per list (default 10, cap 25)" },
+      },
+      additionalProperties: false,
+    },
+    handler: toolGetPerformance,
+  },
+  {
+    name: "pulse_get_brief",
+    description:
+      "A ready-to-paste markdown standup brief of the whole run: headline numbers, failure groups with root-cause signatures, what changed vs the last run, and suggested next steps. For humans (Slack/email), not for further analysis.",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    handler: toolGetBrief,
+  },
 ];
 
 // ============================================================
@@ -797,6 +1290,64 @@ async function handleToolsCall(id, params) {
   }
 }
 
+const PROMPTS = [
+  {
+    name: "pulse-analyze-failures",
+    description: "Full failure triage workflow: summary → failure groups → diagnose the biggest group → recommended fixes.",
+    arguments: [
+      { name: "focus", description: "Optional: a test name or file substring to focus on", required: false },
+    ],
+    messages: [
+      {
+        role: "user",
+        content: {
+          type: "text",
+          text: `Analyze my Playwright Pulse test run.
+
+1. Call pulse_get_summary for the overall picture.
+2. Call pulse_get_failure_groups to cluster the failures by root cause.
+3. For the largest failure group, call pulse_diagnose on its first test id${"{{focus}}"} — assemble the evidence (error, retry drift, cross-run recurrence, trace).
+4. Recommend a concrete fix for each unique root cause, referencing source lines where available. If {{focus}} is given, prioritize tests matching it.`,
+        },
+      },
+    ],
+  },
+  {
+    name: "pulse-standup-brief",
+    description: "One-call standup brief of the latest run, ready to paste into Slack/email.",
+    arguments: [],
+    messages: [
+      {
+        role: "user",
+        content: {
+          type: "text",
+          text: "Give me the standup brief for my latest Playwright Pulse run. Call pulse_get_brief and return its markdown text verbatim (it's already formatted for humans).",
+        },
+      },
+    ],
+  },
+  {
+    name: "pulse-fix-plan",
+    description: "A prioritized fix plan for the current run: group by root cause, cross-reference history recurrence, produce an ordered action list.",
+    arguments: [
+      { name: "hours", description: "Optional: time budget in hours for the fix session", required: false },
+    ],
+    messages: [
+      {
+        role: "user",
+        content: {
+          type: "text",
+          text: `Build a prioritized fix plan for my failing Playwright tests.
+
+1. Call pulse_get_failure_groups to get the unique root causes.
+2. Call pulse_diagnose on a representative test from each group for recurrence and severity.
+3. Produce an ordered fix plan: highest-impact groups first (count × recurrence), with the concrete first debugging step for each${"{{hours}}"}. If {{hours}} is given, fit the plan to that time budget.`,
+        },
+      },
+    ],
+  },
+];
+
 const METHOD_TABLE = {
   async initialize(id, params) {
     jsonResponse(id, {
@@ -822,7 +1373,38 @@ const METHOD_TABLE = {
     jsonResponse(id, { resourceTemplates: [] });
   },
   async "prompts/list"(id) {
-    jsonResponse(id, { prompts: [] });
+    jsonResponse(id, {
+      prompts: PROMPTS.map(({ name, description, arguments: args }) => ({
+        name,
+        description,
+        ...(args?.length ? { arguments: args } : {}),
+      })),
+    });
+  },
+  async "prompts/get"(id, params) {
+    const prompt = PROMPTS.find((p) => p.name === params?.name);
+    if (!prompt) {
+      errorResponse(id, -32602, `Unknown prompt "${params?.name}". Available: ${PROMPTS.map((p) => p.name).join(", ")}`);
+      return;
+    }
+    const argValues = params?.arguments ?? {};
+    for (const a of prompt.arguments || []) {
+      if (a.required && !argValues[a.name]) {
+        errorResponse(id, -32602, `Prompt "${prompt.name}" requires argument "${a.name}"`);
+        return;
+      }
+    }
+    const messages = prompt.messages.map((m) => ({
+      role: m.role,
+      content: {
+        ...m.content,
+        text: m.content.text.replace(/\{\{(\w+)\}\}/g, (_, k) => argValues[k] ?? ""),
+      },
+    }));
+    jsonResponse(id, {
+      description: prompt.description,
+      messages,
+    });
   },
 };
 
