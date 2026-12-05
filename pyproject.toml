@@ -54,6 +54,7 @@ merge-pulse-report       = "pytest_pulse.cli:merge_reports_cli"
 send-email               = "pytest_pulse.cli:send_email_cli"
 generate-email-report    = "pytest_pulse.cli:generate_email_report_cli"
 generate-trend           = "pytest_pulse.cli:generate_trend_cli"
+pulse-mcp                = "pytest_pulse.mcp_server:main"
 
 [tool.setuptools.packages.find]
 where   = ["src"]

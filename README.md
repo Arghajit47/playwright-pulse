@@ -21,6 +21,7 @@
 | **pytest-xdist** | Each worker writes a shard; master merges them |
 | **Sequential runs** | Accumulate reports across runs with `--pulse-no-reset` |
 | **AI Failure Analyzer** | Client-side Claude / OpenAI analysis in the report |
+| **MCP server** | Built-in Model Context Protocol server — AI agents analyze your report via 12 tools, zero dependencies |
 | **Trend history** | Archive runs for historical charts |
 
 ---
@@ -163,8 +164,65 @@ def test_checkout(page, pulse_step):
 | `send-email` | Send report via SMTP |
 | `generate-email-report` | Lightweight email summary HTML |
 | `generate-trend` | Archive current run for trend history |
+| `pulse-mcp` | MCP server for AI agents (12 tools + 3 prompts) |
 
 All commands accept `--outputDir / -o` flag.
+
+---
+
+## 🔌 MCP Server (AI Agents)
+
+pytest-pulse-report ships a built-in **Model Context Protocol** server so AI agents (Cursor, Claude, VS Code, Hermes, or any MCP client) can analyze your test reports conversationally — no more digging through the report folder like a needle in a haystack.
+
+Zero dependencies — pure-stdlib JSON-RPC 2.0 over stdio, same tool set as the JS reporter's server.
+
+### 1. Add to your MCP client config
+
+```json
+{
+  "mcpServers": {
+    "pytest-pulse": {
+      "command": "pulse-mcp",
+      "args": ["--outputDir", "./pulse-report"]
+    }
+  }
+}
+```
+
+Omit `--outputDir` to auto-detect from your `pytest.ini` / `pyproject.toml` (or set the `PULSE_REPORT_DIR` env var). `python -m pytest_pulse.mcp_server --outputDir ./pulse-report` works too.
+
+### 2. Available tools
+
+| Tool                       | What it does |
+|----------------------------|--------------|
+| `pulse_get_summary`        | Run totals, pass rate, duration, browsers, environment — start here |
+| `pulse_list_tests`         | Compact test list; filter by status / file / name / browser, paginated |
+| `pulse_get_test`           | Full detail for one test: error, stack, steps, stdout, retry history, attachments |
+| `pulse_get_failure_groups` | Clusters failures by normalized error signature — "12 failures = 3 unique root causes" |
+| `pulse_get_attachment`     | Lists attachments for a test; can return the screenshot image itself |
+| `pulse_get_trace`          | Locates the trace.zip for a test and the command to open it |
+| `pulse_get_trends`         | Pass-rate history, consistently flaky tests, tests newly broken in the latest run |
+| `pulse_inspect_trace`      | **Reads inside the trace.zip**: action timeline with selectors, durations, source lines, and the failing action's error |
+| `pulse_diagnose`           | One-call triage: error evidence + retry drift (flake indicator) + cross-run recurrence + trace evidence |
+| `pulse_compare_runs`       | What changed vs the last run: newly broken / fixed / still broken |
+| `pulse_get_performance`    | Slowest tests & steps, total test time, retry-wasted time |
+| `pulse_get_brief`          | Ready-to-paste markdown standup brief of the run, for Slack/email |
+
+### 3. One-click prompts
+
+MCP clients (Claude Desktop, Cursor) can invoke curated workflows directly:
+
+- **pulse-analyze-failures** — summary → failure groups → diagnose the biggest group → recommended fixes
+- **pulse-standup-brief** — one call, a standup-ready brief of the latest run
+- **pulse-fix-plan** — prioritized fix plan ordered by impact (count × recurrence)
+
+### 4. Typical agent flow
+
+```
+pulse_get_summary  →  pulse_get_failure_groups  →  pulse_get_test  →  pulse_diagnose  →  pulse_get_trends
+```
+
+The server is **read-only**, mtime-cached (re-reads the report the moment it changes on disk — picks up CI re-runs), and sandboxes all file access to the report directory.
 
 ---
 
