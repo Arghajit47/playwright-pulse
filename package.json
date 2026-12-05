@@ -86,7 +86,7 @@
     "typescript": "^5"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=20"
   },
   "peerDependencies": {
     "@playwright/test": ">=1.40.0"

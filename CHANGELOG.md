@@ -4,6 +4,8 @@
 
 **🚀 Update Highlights**
 
+- **⚠️ Breaking**: **Node >=20 now required** (was >=18). nodemailer 7.x — shipped in 0.3.5 — carries 18 unpatched HIGH-severity advisories (SMTP command injection, CRLF injection, SSRF, DoS), and the patched line (nodemailer 10) requires Node >=20; sharp 0.35 likewise requires >=20.9. Node 18 reached end-of-life in April 2025, and current @playwright/test releases require Node >=20 too. Users on Node 18 should stay on 0.3.5 or upgrade Node.
+
 - **🔒 Security**:
   - **XSS fix in AI Fix error path**: Error messages from the AI analysis feature are no longer injected via `innerHTML`; the error summary is now built with safe DOM APIs (`createElement`/`textContent`) in all generated HTML reports and both bundled docs report samples.
   - **Docs search hardening**: The documentation search (javascript + python pages) now uses a strict allowlist of internal pages, sanitized anchor IDs, and origin/pathname validation before navigation, replacing the previous blocklist-based URL check.
