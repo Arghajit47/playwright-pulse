@@ -1,5 +1,20 @@
 # 📜 Changelog
 
+## **Version 0.3.6**
+
+**🚀 Update Highlights**
+
+- **🔒 Security**:
+  - **XSS fix in AI Fix error path**: Error messages from the AI analysis feature are no longer injected via `innerHTML`; the error summary is now built with safe DOM APIs (`createElement`/`textContent`) in all generated HTML reports and both bundled docs report samples.
+  - **Docs search hardening**: The documentation search (javascript + python pages) now uses a strict allowlist of internal pages, sanitized anchor IDs, and origin/pathname validation before navigation, replacing the previous blocklist-based URL check.
+
+- **🔧 Improvements**:
+  - **Dependency prune**: Removed unused direct dependencies (archiver, class-variance-authority, d3, date-fns, readable-stream, zod) that were shipped to consumers but never imported, slimming the install tree.
+  - **chalk is now a real dependency**: `terminal-logo.mjs` (used by every bin command) statically imports chalk, which previously arrived only transitively — a clean install could crash all CLI commands with `ERR_MODULE_NOT_FOUND`. Pinned to the ESM-compatible v5 line.
+  - **Dependency upgrades**: archiver removed entirely (sendReport.mjs no longer zips); highcharts 12.5→12.6.2, nodemailer 7→10.6.3, sharp 0.34.5→0.35.6, zod 3→4 (subsequently removed as unused); minimatch override 10→11.
+
+**🚀 Previous Releases**
+
 ## **Version 0.3.5**
 
 **🚀 Update Highlights**
