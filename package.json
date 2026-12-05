@@ -24,14 +24,22 @@
     "playwright-report",
     "pulse",
     "ai-failure-analysis",
-    "pulse-report"
+    "pulse-report",
+    "mcp",
+    "model-context-protocol",
+    "ai-agents",
+    "agent",
+    "test-analysis",
+    "cursor",
+    "claude"
   ],
   "main": "dist/reporter/index.js",
   "types": "dist/reporter/index.d.ts",
   "files": [
     "dist",
     "screenshots",
-    "scripts"
+    "scripts",
+    "!scripts/mcp-smoke-test.mjs"
   ],
   "license": "MIT",
   "bin": {
@@ -42,7 +50,8 @@
     "send-email": "scripts/sendReport.mjs",
     "generate-email-report": "scripts/generate-email-report.mjs",
     "generate-trend": "scripts/generate-trend.mjs",
-    "pulse-logo": "scripts/terminal-logo.mjs"
+    "pulse-logo": "scripts/terminal-logo.mjs",
+    "pulse-mcp": "scripts/pulse-mcp-server.mjs"
   },
   "exports": {
     ".": {

@@ -159,6 +159,45 @@ The dashboard includes AI-powered test analysis that provides:
 - Failure pattern recognition
 - Suggested optimizations
 
+## 🔌 MCP Server (AI Agents)
+
+Playwright Pulse ships a built-in **Model Context Protocol** server so AI agents (Cursor, Claude, VS Code, Hermes, or any MCP client) can analyze your test reports conversationally — no more digging through the report folder like a needle in a haystack.
+
+### 1. Add to your MCP client config
+
+```json
+{
+  "mcpServers": {
+    "playwright-pulse": {
+      "command": "npx",
+      "args": ["-y", "@arghajit/playwright-pulse-report", "pulse-mcp", "--outputDir", "./pulse-report"]
+    }
+  }
+}
+```
+
+Omit `--outputDir` to auto-detect from your `playwright.config.ts` (or set the `PULSE_REPORT_DIR` env var).
+
+### 2. Available tools
+
+| Tool                     | What it does                                                                                     |
+|--------------------------|--------------------------------------------------------------------------------------------------|
+| `pulse_get_summary`      | Run totals, pass rate, duration, browsers, environments — start here                              |
+| `pulse_list_tests`       | Compact test list; filter by status / file / name / browser, paginated                            |
+| `pulse_get_test`         | Full detail for one test: error, stack, code snippet, step timeline, stdout/stderr, retry history |
+| `pulse_get_failure_groups` | Clusters failures by normalized error signature — "12 failures = 3 unique root causes"           |
+| `pulse_get_attachment`   | Lists screenshots/videos/traces with paths; can return the screenshot image itself                 |
+| `pulse_get_trace`        | Playwright trace path + the `npx playwright show-trace` command to open it                         |
+| `pulse_get_trends`      | Pass-rate history, consistently flaky tests, tests newly broken in the latest run                  |
+
+### 3. Typical agent flow
+
+```
+pulse_get_summary  →  pulse_get_failure_groups  →  pulse_get_test  →  pulse_get_attachment (includeImage)  →  pulse_get_trends
+```
+
+The server is **read-only**, reads the report fresh on every call (picks up CI re-runs), and sandboxes all file access to the report directory. Large screenshots are auto-compressed before being returned as image content blocks.
+
 ## 📧 Send Report to Mail
 
 The `send-email` CLI wraps the full email flow:
