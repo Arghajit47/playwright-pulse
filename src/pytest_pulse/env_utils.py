@@ -44,9 +44,26 @@ def get_env_details() -> EnvDetails:
     )
 
 
+def validate_output_dir(raw_dir: str | None) -> str | None:
+    """Validate and canonicalize an operator/config-supplied output directory
+    before it reaches any file operation. Rejects control characters and
+    path traversal outside the current working directory."""
+    if raw_dir is None:
+        return None
+    if any(ord(ch) < 32 for ch in raw_dir):
+        raise ValueError("Invalid output directory: control characters are not allowed.")
+    base_dir = os.path.realpath(os.getcwd())
+    resolved_dir = os.path.realpath(os.path.join(base_dir, raw_dir))
+    if os.path.commonpath([base_dir, resolved_dir]) != base_dir:
+        raise ValueError(
+            "Invalid output directory: path traversal outside working directory is not allowed."
+        )
+    return resolved_dir
+
+
 def get_reporter_config(custom_dir: str | None = None) -> dict[str, str]:
     """Read output settings from config files (pytest.ini, pyproject.toml, etc.)."""
-    output_dir = custom_dir or "pulse-report"
+    output_dir = validate_output_dir(custom_dir) or "pulse-report"
     output_file = "playwright-pulse-report.json"
     
     import re
@@ -57,10 +74,14 @@ def get_reporter_config(custom_dir: str | None = None) -> dict[str, str]:
                     content = f.read()
                 m = re.search(r"pulse[_-]output[_-]dir\s*=\s*(.+)", content)
                 if m and not custom_dir:
-                    output_dir = m.group(1).strip().strip('"').strip("'")
+                    output_dir = validate_output_dir(
+                        m.group(1).strip().strip('"').strip("'")
+                    ) or "pulse-report"
                 m2 = re.search(r"pulse[_-]output[_-]file\s*=\s*(.+)", content)
                 if m2:
-                    output_file = m2.group(1).strip().strip('"').strip("'")
+                    candidate_file = os.path.basename(m2.group(1).strip().strip('"').strip("'"))
+                    if candidate_file and candidate_file not in (".", ".."):
+                        output_file = candidate_file
             except Exception:
                 pass
     return {"outputDir": output_dir, "outputFile": output_file}

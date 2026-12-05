@@ -989,6 +989,10 @@ def generate_worker_distribution_chart(results):
         {"name": "Skipped", "data": [worker_data[wid]['skipped'] for wid in worker_ids], "color": "#f59e0b"},
     ]
 
+    full_worker_data_json = json.dumps(full_worker_data).replace('<', '\\u003c')
+    categories_json = json.dumps(categories).replace('<', '\\u003c')
+    series_json = json.dumps(series).replace('<', '\\u003c')
+
     modal_style = """.worker-modal-overlay { position: fixed; z-index: 1050; left: 0; top: 0; width: 100%; height: 100%; overflow: auto; background-color: rgba(0,0,0,0.85); display: none; align-items: center; justify-content: center; backdrop-filter: blur(4px); -webkit-backdrop-filter: blur(4px); }
       .worker-modal-content { background-color: var(--bg-card, #ffffff); color: var(--text-color, #1f2937); padding: 30px; border: 1px solid var(--border-color, #e5e7eb); width: 80%; max-width: 700px; border-radius: 12px; position: relative; box-shadow: 0 20px 25px -5px rgba(0,0,0,0.1), 0 10px 10px -5px rgba(0,0,0,0.04); flex-shrink: 0; margin: 20px; z-index: 1051; transform: translateZ(0); -webkit-transform: translateZ(0); }
       .worker-modal-close { position: absolute; top: 20px; right: 25px; font-size: 28px; font-weight: 400; cursor: pointer; line-height: 1; z-index: 10; color: var(--text-color-secondary, #6b7280); transition: color 0.2s ease, transform 0.2s ease; user-select: none; -webkit-user-select: none; }
@@ -1057,9 +1061,9 @@ def generate_worker_distribution_chart(results):
 
         if (typeof Highcharts !== 'undefined') {{
           try {{
-            const fullData = {json.dumps(full_worker_data)};
-            const categories = {json.dumps(categories)};
-            const seriesData = {json.dumps(series)};
+            const fullData = {full_worker_data_json};
+            const categories = {categories_json};
+            const seriesData = {series_json};
             
             Highcharts.chart('{chart_id}', {{
               chart: {{ type: 'bar', backgroundColor: 'transparent', height: 350 }},
@@ -1806,7 +1810,7 @@ def generate_html(report_data, trend_data=None):
                 retry_tabs_html = get_test_content_html(test, 'single')
 
             tests_html += f"""
-            <div class="test-case" data-status="{header_status}" data-browser="{sanitize_html(browser)}" data-tags="{','.join(test.get('tags', [])).lower()}">
+            <div class="test-case" data-status="{header_status}" data-browser="{sanitize_html(browser)}" data-tags="{sanitize_html(','.join(str(t) for t in test.get('tags', [])).lower())}">
                 <div class="test-case-header" role="button" aria-expanded="false">
                   <div class="test-case-summary">
                     <span class="test-case-title" title="{sanitize_html(test.get('name'))}">{sanitize_html(test_title)}</span>
@@ -4020,18 +4024,19 @@ function copyErrorToClipboard(button) {{
 def main():
     args = sys.argv[1:]
     custom_output_dir = None
-    for i in range(len(args)):
-        if args[i] in ["--outputDir", "-o"]:
+    for i, arg in enumerate(args):
+        if arg in ["--outputDir", "-o"]:
             if i + 1 < len(args):
                 custom_output_dir = args[i + 1]
             break
 
-    # To run the trend generation script
-    current_dir = Path(__file__).parent
-    archive_run_script_path = current_dir / "generate-trend.mjs"
-
-    # Simplified config read (In real app, you'd translate getReporterConfig)
-    output_dir = custom_output_dir if custom_output_dir else DEFAULT_OUTPUT_DIR
+    raw_output_dir = custom_output_dir if custom_output_dir else DEFAULT_OUTPUT_DIR
+    if any(ord(ch) < 32 for ch in raw_output_dir):
+        raise ValueError("Invalid output directory: control characters are not allowed.")
+    base_dir = os.path.realpath(os.getcwd())
+    output_dir = os.path.realpath(os.path.join(base_dir, raw_output_dir))
+    if os.path.commonpath([base_dir, output_dir]) != base_dir:
+        raise ValueError("Invalid output directory: path traversal outside working directory is not allowed.")
     output_file = "playwright-pulse-report.json"
     
     # Python equivalent logic for mergeSequentialReportsIfNeeded would go here

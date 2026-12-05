@@ -784,7 +784,7 @@ class PulseReporter:
 
 def _make_test_id(item: pytest.Item) -> str:
     """Stable unique ID based on nodeid hash (mirrors JS project-testId pattern)."""
-    h = hashlib.md5(item.nodeid.encode()).hexdigest()[:20]
+    h = hashlib.sha256(item.nodeid.encode()).hexdigest()[:20]
     suite = _get_suite_name(item).replace(" ", "_")[:20]
     return f"{suite}-{h}"
 

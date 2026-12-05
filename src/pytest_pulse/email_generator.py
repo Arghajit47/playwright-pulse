@@ -14,7 +14,7 @@ from .shared_ui import (
     LOGO_BASE64 as LOGO, sanitize_html, capitalize,
     format_duration, get_status_icon, get_severity_color
 )
-from .env_utils import get_reporter_config
+from .env_utils import get_reporter_config, validate_output_dir
 from .shared_ui import console, error_console
 
 # ── Chalk-like colour helpers ──────────────────────────────────────────────────
@@ -531,22 +531,7 @@ def generate_minified_html(report_data, logo=None):
 
 
 # ── Config reader ──────────────────────────────────────────────────────────────
-def get_reporter_config(custom_dir=None):
-    output_dir = custom_dir or DEFAULT_OUTPUT_DIR
-    output_file = "playwright-pulse-report.json"
-    for ini in ("pytest.ini", "setup.cfg", "pyproject.toml"):
-        if os.path.isfile(ini):
-            try:
-                content = open(ini).read()
-                m = re.search(r"pulse[_-]output[_-]dir\s*=\s*(.+)", content)
-                if m and not custom_dir:
-                    output_dir = m.group(1).strip().strip('"').strip("'")
-                m2 = re.search(r"pulse[_-]output[_-]file\s*=\s*(.+)", content)
-                if m2:
-                    output_file = m2.group(1).strip().strip('"').strip("'")
-            except Exception:
-                pass
-    return {"outputDir": output_dir, "outputFile": output_file}
+# Uses get_reporter_config imported from .env_utils (validated & canonicalized).
 
 
 def merge_sequential_reports_if_needed(output_dir):
@@ -566,7 +551,7 @@ async def main():
     if os.environ.get("SKIP_LOGO") != "true":
         animate()
 
-    config = get_reporter_config(custom_output_dir)
+    config = get_reporter_config(validate_output_dir(custom_output_dir))
     output_dir = config["outputDir"]
     output_file = config["outputFile"]
 

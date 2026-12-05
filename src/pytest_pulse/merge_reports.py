@@ -26,6 +26,14 @@ TEMP_SHARD_PREFIX = "pulse-shard-results-"
 
 # ── Sequential-run merge (resetOnEachRun=False) ────────────────────────────────
 
+def _safe_join(base_dir: str, *parts: str) -> str:
+    base_real = os.path.realpath(base_dir)
+    target_real = os.path.realpath(os.path.join(base_real, *parts))
+    if os.path.commonpath([base_real, target_real]) != base_real:
+        raise ValueError(f"Unsafe path outside {base_real}: {target_real}")
+    return target_real
+
+
 def merge_sequential_reports(output_dir: str, individual_sub: str = INDIVIDUAL_SUBDIR) -> Optional[str]:
     """
     Scan *output_dir*/*individual_sub* for timestamped JSON files and combine
@@ -33,14 +41,15 @@ def merge_sequential_reports(output_dir: str, individual_sub: str = INDIVIDUAL_S
 
     Returns the path of the merged file, or None if nothing was found.
     """
-    sub_dir = os.path.join(output_dir, individual_sub)
+    base_real = os.path.realpath(output_dir)
+    sub_dir = _safe_join(base_real, individual_sub)
     if not os.path.isdir(sub_dir):
         console.print(f"[bold blue]PulseReport:[/bold blue] No individual reports directory found at {sub_dir}")
         return None
 
     json_files = sorted(
         [f for f in os.listdir(sub_dir) if f.endswith(".json")],
-        key=lambda f: os.path.getmtime(os.path.join(sub_dir, f)),
+        key=lambda f: os.path.getmtime(_safe_join(sub_dir, f)),
     )
 
     if not json_files:
@@ -49,7 +58,7 @@ def merge_sequential_reports(output_dir: str, individual_sub: str = INDIVIDUAL_S
 
     reports = []
     for fname in json_files:
-        fpath = os.path.join(sub_dir, fname)
+        fpath = _safe_join(sub_dir, fname)
         try:
             with open(fpath, "r", encoding="utf-8") as fh:
                 reports.append(json.load(fh))
@@ -60,7 +69,7 @@ def merge_sequential_reports(output_dir: str, individual_sub: str = INDIVIDUAL_S
         return None
 
     merged = _merge_report_list(reports)
-    out_path = os.path.join(output_dir, DEFAULT_OUTPUT_FILE)
+    out_path = _safe_join(base_real, DEFAULT_OUTPUT_FILE)
     with open(out_path, "w", encoding="utf-8") as fh:
         json.dump(merged, fh, indent=2, ensure_ascii=False)
     console.print(f"[bold blue]PulseReport:[/bold blue] Sequential reports merged → {out_path}")
@@ -93,21 +102,33 @@ def merge_shard_directories(
         console.print(f"  - {os.path.basename(d)}")
 
     # Pre-merge sequential reports within each shard if needed
+    base_dir = os.path.realpath(output_dir)
     for shard_dir in shard_dirs:
-        if os.path.isdir(os.path.join(shard_dir, individual_sub)):
-            console.print(f"  Merging sequential reports in shard {os.path.basename(shard_dir)} …")
-            merge_sequential_reports(shard_dir, individual_sub)
+        resolved_shard = os.path.realpath(shard_dir)
+        if os.path.commonpath([base_dir, resolved_shard]) != base_dir:
+            continue
+        shard_individual = _safe_join(resolved_shard, individual_sub)
+        if os.path.isdir(shard_individual):
+            console.print(f"  Merging sequential reports in shard {os.path.basename(resolved_shard)} …")
+            merge_sequential_reports(resolved_shard, individual_sub)
 
     reports = []
     for shard_dir in shard_dirs:
-        json_path = os.path.join(shard_dir, output_file)
+        resolved_shard = os.path.realpath(shard_dir)
+        if os.path.commonpath([base_dir, resolved_shard]) != base_dir:
+            continue
+        json_path = os.path.realpath(os.path.join(resolved_shard, os.path.basename(output_file)))
+        if os.path.commonpath([resolved_shard, json_path]) != resolved_shard:
+            continue
         if not os.path.exists(json_path):
             # If the main report is missing, try to merge shard files if they exist
-            merged_shard = merge_shard_files(shard_dir, output_file, cleanup=cleanup)
+            merged_shard = merge_shard_files(resolved_shard, output_file, cleanup=cleanup)
             if not merged_shard:
                 console.print(f"  Warning: {json_path} not found and no shard files found in {shard_dir}, skipping")
                 continue
-            json_path = merged_shard
+            json_path = os.path.realpath(merged_shard)
+            if os.path.commonpath([resolved_shard, json_path]) != resolved_shard:
+                continue
 
         try:
             with open(json_path, "r", encoding="utf-8") as fh:
@@ -121,14 +142,23 @@ def merge_shard_directories(
     merged = _merge_report_list(reports)
 
     # Consolidate attachments
-    global_attachments = os.path.join(output_dir, ATTACHMENTS_SUBDIR)
+    global_attachments = os.path.realpath(os.path.join(base_dir, ATTACHMENTS_SUBDIR))
+    if os.path.commonpath([base_dir, global_attachments]) != base_dir:
+        raise ValueError("Invalid attachments directory path.")
     for shard_dir in shard_dirs:
-        shard_att = os.path.join(shard_dir, ATTACHMENTS_SUBDIR)
+        resolved_shard = os.path.realpath(shard_dir)
+        if os.path.commonpath([base_dir, resolved_shard]) != base_dir:
+            continue
+        shard_att = os.path.realpath(os.path.join(resolved_shard, ATTACHMENTS_SUBDIR))
+        if os.path.commonpath([resolved_shard, shard_att]) != resolved_shard:
+            continue
         if os.path.isdir(shard_att):
             os.makedirs(global_attachments, exist_ok=True)
             shutil.copytree(shard_att, global_attachments, dirs_exist_ok=True)
 
-    out_path = os.path.join(output_dir, output_file)
+    out_path = os.path.realpath(os.path.join(base_dir, os.path.basename(output_file)))
+    if os.path.commonpath([base_dir, out_path]) != base_dir:
+        raise ValueError("Invalid output report path.")
     with open(out_path, "w", encoding="utf-8") as fh:
         json.dump(merged, fh, indent=2, ensure_ascii=False)
     console.print(f"\n[bold blue]PulseReport:[/bold blue] Merged report → {out_path}")
@@ -152,11 +182,12 @@ def merge_shard_files(
     Scan *output_dir* for individual shard files (pulse-shard-results-*.json),
     merge them into *output_file*, and optionally clean them up.
     """
-    if not os.path.isdir(output_dir):
+    base_dir = os.path.realpath(output_dir)
+    if not os.path.isdir(base_dir):
         return None
 
     shard_files = sorted([
-        f for f in os.listdir(output_dir)
+        f for f in os.listdir(base_dir)
         if (f.startswith(TEMP_SHARD_PREFIX) or f.startswith("." + TEMP_SHARD_PREFIX))
         and f.endswith(".json")
     ])
@@ -164,11 +195,13 @@ def merge_shard_files(
     if not shard_files:
         return None
 
-    console.print(f"[bold blue]PulseReport:[/bold blue] Found {len(shard_files)} shard file(s) in {output_dir}")
+    console.print(f"[bold blue]PulseReport:[/bold blue] Found {len(shard_files)} shard file(s) in {base_dir}")
     
     reports = []
     for fname in shard_files:
-        fpath = os.path.join(output_dir, fname)
+        fpath = os.path.realpath(os.path.join(base_dir, fname))
+        if os.path.commonpath([base_dir, fpath]) != base_dir:
+            continue
         try:
             with open(fpath, "r", encoding="utf-8") as fh:
                 reports.append(json.load(fh))
@@ -180,7 +213,9 @@ def merge_shard_files(
 
     merged = _merge_report_list(reports)
     
-    out_path = os.path.join(output_dir, output_file)
+    out_path = os.path.realpath(os.path.join(base_dir, os.path.basename(output_file)))
+    if os.path.commonpath([base_dir, out_path]) != base_dir:
+        raise ValueError("Invalid output report path.")
     with open(out_path, "w", encoding="utf-8") as fh:
         json.dump(merged, fh, indent=2, ensure_ascii=False)
     console.print(f"[bold blue]PulseReport:[/bold blue] Shard files merged → {out_path}")
@@ -189,7 +224,9 @@ def merge_shard_files(
     if cleanup:
         for fname in shard_files:
             try:
-                os.unlink(os.path.join(output_dir, fname))
+                fpath = os.path.realpath(os.path.join(base_dir, fname))
+                if os.path.commonpath([base_dir, fpath]) == base_dir:
+                    os.unlink(fpath)
             except OSError:
                 pass
         console.print("[bold blue]PulseReport:[/bold blue] Shard files cleanup complete.")
@@ -201,12 +238,13 @@ def merge_shard_files(
 
 def archive_trend(output_dir: str, output_file: str = DEFAULT_OUTPUT_FILE, max_history: int = 15) -> None:
     """Copy the current run JSON into a *history/* sub-directory for trend analysis."""
-    src = os.path.join(output_dir, output_file)
+    base_real = os.path.realpath(output_dir)
+    src = _safe_join(base_real, os.path.basename(output_file))
     if not os.path.isfile(src):
         console.print(f"[bold blue]PulseReport:[/bold blue] {src} not found, cannot archive trend.")
         return
 
-    history_dir = os.path.join(output_dir, "history")
+    history_dir = _safe_join(base_real, "history")
     os.makedirs(history_dir, exist_ok=True)
 
     try:
@@ -225,7 +263,7 @@ def archive_trend(output_dir: str, output_file: str = DEFAULT_OUTPUT_FILE, max_h
         console.print(f"[bold blue]PulseReport:[/bold blue] Cannot read {src}: {exc}")
         return
 
-    dest = os.path.join(history_dir, f"trend-{ts_ms}.json")
+    dest = _safe_join(history_dir, f"trend-{ts_ms}.json")
     shutil.copy2(src, dest)
     console.print(f"[bold blue]PulseReport:[/bold blue] Archived trend → {dest}")
 
@@ -238,7 +276,7 @@ def archive_trend(output_dir: str, output_file: str = DEFAULT_OUTPUT_FILE, max_h
         to_delete = history_files[: len(history_files) - max_history]
         for fname in to_delete:
             try:
-                os.unlink(os.path.join(history_dir, fname))
+                os.unlink(_safe_join(history_dir, fname))
             except OSError:
                 pass
         console.print(f"[bold blue]PulseReport:[/bold blue] Pruned {len(to_delete)} old history files.")
@@ -258,28 +296,30 @@ def _merge_report_list(reports: list) -> dict:
 
 
 def _get_shard_dirs(output_dir: str, output_file: str, individual_sub: str) -> list:
-    if not os.path.isdir(output_dir):
+    base_real = os.path.realpath(output_dir)
+    if not os.path.isdir(base_real):
         return []
 
     dirs = []
-    for entry in os.scandir(output_dir):
+    for entry in os.scandir(base_real):
         if not entry.is_dir():
             continue
         if entry.name in (ATTACHMENTS_SUBDIR, individual_sub):
             continue
-        has_report = os.path.isfile(os.path.join(entry.path, output_file))
-        has_individual = os.path.isdir(os.path.join(entry.path, individual_sub))
+        entry_real = _safe_join(base_real, entry.name)
+        has_report = os.path.isfile(_safe_join(entry_real, os.path.basename(output_file)))
+        has_individual = os.path.isdir(_safe_join(entry_real, individual_sub))
 
         # Also check if this directory contains any shard files (xdist-style)
         # which might not have been merged yet by the worker's master process.
         has_shards = any(
             (f.startswith(TEMP_SHARD_PREFIX) or f.startswith("." + TEMP_SHARD_PREFIX))
             and f.endswith(".json")
-            for f in os.listdir(entry.path)
+            for f in os.listdir(entry_real)
         )
 
         if has_report or has_individual or has_shards:
-            dirs.append(entry.path)
+            dirs.append(entry_real)
     return dirs
 
 

@@ -183,6 +183,21 @@ class GlobalSearchManager {
     return true;
   }
 
+  // Single guarded navigation gate: allowlist + same-origin check before any
+  // window.location assignment (open-redirect defense in depth).
+  navigateTo(url) {
+    if (typeof url !== 'string' || !this.isValidInternalUrl(url)) return;
+    try {
+      const resolved = new URL(url, document.baseURI);
+      const here = new URL(document.baseURI);
+      if (resolved.protocol !== here.protocol) return;
+      if (resolved.host !== here.host) return;
+      window.location.href = resolved.href;
+    } catch (e) {
+      /* malformed URL — refuse to navigate */
+    }
+  }
+
   // Escape HTML to prevent XSS attacks
   escapeHtml(text) {
     if (!text || typeof text !== 'string') return '';
@@ -235,8 +250,8 @@ class GlobalSearchManager {
         );
         if (firstResult && this.searchDropdown.classList.contains("visible")) {
           const url = firstResult.dataset.url;
-          if (url && this.isValidInternalUrl(url)) {
-            window.location.href = url;
+          if (url) {
+            this.navigateTo(url);
           }
         }
       }
@@ -413,8 +428,8 @@ class GlobalSearchManager {
       } else if (action === "collapse") {
         this.isExpanded = false;
         this.showDropdown(query);
-      } else if (url && this.isValidInternalUrl(url)) {
-        window.location.href = url;
+      } else if (url) {
+        this.navigateTo(url);
       }
     };
     

@@ -34,7 +34,12 @@ def _find_report_json(output_dir: str, output_file: str) -> str:
 def _resolve_dirs(args) -> tuple[str, str]:
     """Return (output_dir, output_file)."""
     config = get_reporter_config(getattr(args, "output_dir", None))
-    return os.path.abspath(config["outputDir"]), config["outputFile"]
+    base_dir = os.path.realpath(os.getcwd())
+    resolved_dir = os.path.realpath(os.path.join(base_dir, config["outputDir"]))
+    if os.path.commonpath([base_dir, resolved_dir]) != base_dir:
+        raise ValueError("Invalid output directory: path traversal outside working directory is not allowed.")
+    safe_file = os.path.basename(config["outputFile"]) or "playwright-pulse-report.json"
+    return resolved_dir, safe_file
 
 
 # ── generate-pulse-report ───────────────────────────────────────────────────────

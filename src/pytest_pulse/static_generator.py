@@ -12,6 +12,7 @@ import re
 from pathlib import Path
 from datetime import datetime
 
+from .env_utils import validate_output_dir
 from .shared_ui import (
     LOGO_BASE64, ansi_to_html, sanitize_html, capitalize,
     format_playwright_error, format_duration, get_status_badge,
@@ -690,6 +691,10 @@ def generate_worker_distribution_chart(results):
         {"name": "Skipped", "data": [worker_data[wid]['skipped'] for wid in worker_ids], "color": "#f59e0b"},
     ]
 
+    full_worker_data_json = json.dumps(full_worker_data).replace('<', '\\u003c')
+    categories_json = json.dumps(categories).replace('<', '\\u003c')
+    series_json = json.dumps(series).replace('<', '\\u003c')
+
     # Build Highcharts series
     hc_series = []
     for s in series:
@@ -771,9 +776,9 @@ def generate_worker_distribution_chart(results):
 
         if (typeof Highcharts !== 'undefined') {{
           try {{
-            const fullData = {json.dumps(full_worker_data)};
-            const categories = {json.dumps(categories)};
-            const seriesData = {json.dumps(series)};
+            const fullData = {full_worker_data_json};
+            const categories = {categories_json};
+            const seriesData = {series_json};
             
             Highcharts.chart('{chart_id}', {{
               chart: {{ type: 'bar', backgroundColor: 'transparent', height: 350 }},
@@ -1529,7 +1534,7 @@ def generate_html(report_data, trend_data=None):
                 retry_tabs_html = get_test_content_html(test, 'single')
 
             tests_html += f"""
-            <div class="test-case" data-status="{header_status}" data-browser="{sanitize_html(browser)}" data-tags="{','.join(test.get('tags', [])).lower()}">
+            <div class="test-case" data-status="{header_status}" data-browser="{sanitize_html(browser)}" data-tags="{sanitize_html(','.join(str(t) for t in test.get('tags', [])).lower())}">
                 <div class="test-case-header" role="button" aria-expanded="false">
                   <div class="test-case-summary">
                     <span class="test-case-title" title="{sanitize_html(test.get('name'))}">{sanitize_html(test_title)}</span>
@@ -4658,62 +4663,34 @@ ${{codeSnippet}}`;
 def main():
     args = sys.argv[1:]
     custom_output_dir = None
-    for i in range(len(args)):
-        if args[i] in ["--outputDir", "-o"]:
+    for i, arg in enumerate(args):
+        if arg in ["--outputDir", "-o"]:
             if i + 1 < len(args):
-                custom_output_dir = args[i + 1]
+                custom_output_dir = validate_output_dir(args[i + 1])
             break
 
-    # To run the trend generation script
-    current_dir = Path(__file__).parent
-    archive_run_script_path = current_dir / "generate-trend.mjs"
-
-    # Simplified config read (In real app, you'd translate getReporterConfig)
-    output_dir = custom_output_dir if custom_output_dir else DEFAULT_OUTPUT_DIR
+    raw_output_dir = custom_output_dir if custom_output_dir else DEFAULT_OUTPUT_DIR
+    base_dir = os.path.realpath(os.getcwd())
+    output_dir = os.path.realpath(os.path.join(base_dir, raw_output_dir))
+    if os.path.commonpath([base_dir, output_dir]) != base_dir or (
+        output_dir != base_dir and not output_dir.startswith(base_dir + os.sep)
+    ):
+        raise ValueError("Invalid output directory: path traversal outside working directory is not allowed.")
     output_file = "playwright-pulse-report.json"
 
-    report_json_path = Path(output_dir) / output_file
-    report_html_path = Path(output_dir) / DEFAULT_HTML_FILE
-    history_dir = Path(output_dir) / "history"
+    report_json_path = Path(os.path.join(output_dir, output_file))
+    report_html_path = Path(os.path.join(output_dir, DEFAULT_HTML_FILE))
+    history_dir = Path(os.path.join(output_dir, "history"))
     history_file_prefix = "trend-"
     max_history_files = 15
 
     console.print("Starting static HTML report generation...", style="blue")
     console.print(f"Output directory set to: [cyan]{output_dir}[/cyan]")
 
-    # Step 1: Archive current run data to history (Native Python implementation)
+    # Step 1: Archive current run data to history
     try:
-        if not history_dir.exists():
-            history_dir.mkdir(parents=True, exist_ok=True)
-        
-        if report_json_path.exists():
-            with open(report_json_path, "r", encoding="utf-8") as f:
-                current_data = json.load(f)
-            
-            run_ts = current_data.get('run', {}).get('timestamp')
-            if run_ts:
-                try:
-                    # Parse timestamp and convert to ms for filename consistency
-                    dt = datetime.fromisoformat(run_ts.replace('Z', '+00:00'))
-                    ts_ms = int(dt.timestamp() * 1000)
-                    history_file_path = history_dir / f"{history_file_prefix}{ts_ms}.json"
-                    
-                    with open(history_file_path, "w", encoding="utf-8") as f:
-                        json.dump(current_data, f, indent=2)
-                    console.print(f"Archived current run to: {history_file_path}")
-                    
-                    # Prune old history files
-                    h_files = sorted([f for f in history_dir.iterdir() if f.name.startswith(history_file_prefix) and f.name.endswith(".json")],
-                                   key=lambda x: int(x.name.replace(history_file_prefix, "").replace(".json", "")))
-                    if len(h_files) > max_history_files:
-                        for f_to_del in h_files[:-max_history_files]:
-                            f_to_del.unlink()
-                            # console.print(f"Pruned old history file: {f_to_del.name}")
-                except Exception as e:
-                    console.print(f"Warning: Failed to parse timestamp or prune history: {e}", style="bold yellow")
-        else:
-            console.print(f"Warning: Report JSON not found at {report_json_path}. Skipping archive.", style="bold yellow")
-            
+        from pytest_pulse.merge_reports import archive_trend
+        archive_trend(output_dir, output_file, max_history=max_history_files)
         console.print("Current run data archiving to history completed.")
     except Exception as e:
         console.print(f"Failed to archive current run data. Report might use stale or incomplete historical trends. {e}")
