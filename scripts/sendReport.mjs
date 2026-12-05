@@ -1,7 +1,6 @@
 #!/usr/bin/env node
 import nodemailer from "nodemailer";
 import path from "path";
-import archiver from "archiver";
 import {
   createWriteStream,
   readFileSync as fsReadFileSync,

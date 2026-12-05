@@ -4925,7 +4925,17 @@ function getAIFix(button) {
             console.error('AI Fix Error:', err);
             button.disabled = false;
             button.querySelector('.ai-text').textContent = 'AI Fix';
-            aiContent.innerHTML = \`<div class="test-error-summary"><strong>Error:</strong> Failed to get AI analysis. Please check the console for details. <br><br> \${err.message}</div>\`;
+            aiContent.textContent = '';
+            const errorSummary = document.createElement('div');
+            errorSummary.className = 'test-error-summary';
+            const errorLabel = document.createElement('strong');
+            errorLabel.textContent = 'Error:';
+            errorSummary.appendChild(errorLabel);
+            errorSummary.appendChild(document.createTextNode(' Failed to get AI analysis. Please check the console for details.'));
+            errorSummary.appendChild(document.createElement('br'));
+            errorSummary.appendChild(document.createElement('br'));
+            errorSummary.appendChild(document.createTextNode(err && err.message ? err.message : 'Unknown error'));
+            aiContent.appendChild(errorSummary);
         });
 
     } catch (e) {

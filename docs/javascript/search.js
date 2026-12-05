@@ -9,7 +9,16 @@ class GlobalSearchManager {
     this.currentQuery = "";
     this.debounceTimer = null;
     this.searchData = [];
+    this.displayedResults = [];
     this.isExpanded = false;
+    this.allowedPages = new Map([
+      ["index.html", "index.html"],
+      ["reporters-scripts.html", "reporters-scripts.html"],
+      ["report-features.html", "report-features.html"],
+      ["advanced-usage.html", "advanced-usage.html"],
+      ["comparison.html", "comparison.html"],
+      ["reference.html", "reference.html"]
+    ]);
 
     this.initializeSearchData();
     this.initializeEventListeners();
@@ -52,8 +61,11 @@ class GlobalSearchManager {
         
         if (heading && heading.textContent.trim()) {
           const title = heading.textContent.trim();
-          const sectionId = section.id || heading.id || `section-${index}`;
-          const url = sectionId ? `${page.file}#${sectionId}` : page.file;
+          const rawSectionId = section.id || heading.id || `section-${index}`;
+          const safeSectionId = /^[a-zA-Z0-9_.-]+$/.test(rawSectionId)
+            ? rawSectionId
+            : `section-${index}`;
+          const url = safeSectionId ? `${page.file}#${safeSectionId}` : page.file;
           
           // Get description from the next paragraph or section content
           let description = '';
@@ -161,26 +173,49 @@ class GlobalSearchManager {
     return 'guide';
   }
 
+  resolveSafeInternalUrl(url) {
+    if (!url || typeof url !== 'string') return null;
+
+    const trimmed = url.trim();
+    if (trimmed.includes('?') || trimmed.includes('\\')) return null;
+
+    const hashIndex = trimmed.indexOf('#');
+    const filePart = hashIndex === -1 ? trimmed : trimmed.slice(0, hashIndex);
+    const hashPart = hashIndex === -1 ? '' : trimmed.slice(hashIndex + 1);
+
+    const safeFile = this.allowedPages.get(filePart);
+    if (!safeFile) return null;
+
+    if (!hashPart) return safeFile;
+    if (!/^[a-zA-Z0-9_.-]+$/.test(hashPart)) return null;
+
+    return `${safeFile}#${encodeURIComponent(hashPart)}`;
+  }
+
   isValidInternalUrl(url) {
-    if (!url || typeof url !== 'string') return false;
+    return this.resolveSafeInternalUrl(url) !== null;
+  }
 
-    // Remove any leading/trailing whitespace
-    url = url.trim();
+  navigateToResult(resultIndex) {
+    const index = Number.parseInt(resultIndex, 10);
+    if (!Number.isInteger(index) || index < 0 || index >= this.displayedResults.length) {
+      return;
+    }
 
-    // Block absolute URLs with protocols
-    if (/^(https?:)?\/\//i.test(url)) return false;
+    const item = this.displayedResults[index];
+    const safeUrl = item ? this.resolveSafeInternalUrl(item.url) : null;
+    if (!safeUrl) return;
 
-    // Block javascript: and data: protocols
-    if (/^(javascript|data|vbscript|file|about):/i.test(url)) return false;
+    const resolved = new URL(safeUrl, window.location.href);
+    if (
+      resolved.origin !== window.location.origin ||
+      !resolved.pathname.startsWith('/') ||
+      resolved.pathname.startsWith('//')
+    ) {
+      return;
+    }
 
-    // Allow only relative URLs that look like internal documentation links
-    // Must be .html file or have # anchor, and no dangerous characters
-    if (!/^[a-zA-Z0-9_\-\.#]+$/.test(url.split('?')[0])) return false;
-
-    // Must end with .html or contain .html#
-    if (!(/\.html(#.*)?$/.test(url))) return false;
-
-    return true;
+    window.location.assign(`${resolved.pathname}${resolved.hash}`);
   }
 
   // Escape HTML to prevent XSS attacks
@@ -231,13 +266,10 @@ class GlobalSearchManager {
         this.hideDropdown();
       } else if (e.key === "Enter") {
         const firstResult = this.searchDropdown.querySelector(
-          ".search-result-item[data-url]"
+          ".search-result-item[data-result-index]"
         );
         if (firstResult && this.searchDropdown.classList.contains("visible")) {
-          const url = firstResult.dataset.url;
-          if (url && this.isValidInternalUrl(url)) {
-            window.location.href = url;
-          }
+          this.navigateToResult(firstResult.dataset.resultIndex);
         }
       }
     });
@@ -329,13 +361,18 @@ class GlobalSearchManager {
     this.searchDropdown.appendChild(categoryDiv);
 
     // Create result items using DOM APIs
+    this.displayedResults = [];
     results.forEach((item) => {
       // Validate URL before using it
-      if (!item.url || !this.isValidInternalUrl(item.url)) return;
+      const safeUrl = item && item.url ? this.resolveSafeInternalUrl(item.url) : null;
+      if (!safeUrl) return;
+
+      const resultIndex = this.displayedResults.length;
+      this.displayedResults.push({ ...item, url: safeUrl });
 
       const resultItem = document.createElement('div');
       resultItem.className = 'search-result-item';
-      resultItem.setAttribute('data-url', item.url);
+      resultItem.setAttribute('data-result-index', String(resultIndex));
       resultItem.style.cursor = 'pointer';
 
       // Create icon
@@ -404,7 +441,7 @@ class GlobalSearchManager {
       e.preventDefault();
       e.stopPropagation();
       
-      const url = clickedItem.dataset.url;
+      const resultIndex = clickedItem.dataset.resultIndex;
       const action = clickedItem.dataset.action;
       
       if (action === "expand") {
@@ -413,8 +450,8 @@ class GlobalSearchManager {
       } else if (action === "collapse") {
         this.isExpanded = false;
         this.showDropdown(query);
-      } else if (url && this.isValidInternalUrl(url)) {
-        window.location.href = url;
+      } else if (resultIndex !== undefined) {
+        this.navigateToResult(resultIndex);
       }
     };
     
