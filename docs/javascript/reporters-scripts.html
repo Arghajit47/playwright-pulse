@@ -366,7 +366,7 @@
             wrapper <code>|| exit 1</code> would mask the gate's exit 2 — CI code 0/1/2
             must stay distinguishable) as the final workflow step, and publish
             <code>pulse-notify --step-summary</code> in a <code>if: always()</code> step
-            so the brief appears even when the gate blocks the run. This is the complete
+            so the brief appears even when the gate blocks the run. Note the boundary: the step summary carries the <em>run brief</em> (headlines, failure groups, what changed) — it does not re-derive the gate's policy verdicts; the breach reasons are in the gate step's live log output. This is the complete
             option list; every option composes with every other in a single
             invocation — <code>npx pulse-gate --help</code> is not wired (binary
             docs live here), but all flags are documented above.

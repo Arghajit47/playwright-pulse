@@ -81,7 +81,19 @@ const HISTORY_DIR_ARG = argValue("--history-dir");
 const HISTORY_FILE_PREFIX = "trend-";
 const effectiveStatus = (t) => t.final_status || t.status;
 /** Stable identity across runs: name + browser (matches the MCP server). */
-const testKey = (t) => (t.browser ? `${t.name} [${t.browser}]` : t.name);
+/**
+ * Stable identity: name + browser NAME (strip " v<version> on <OS>" tails).
+ * A Chrome 120 -> Chrome 121 bump (or an OS label change) is the same test to
+ * the policy checks — versions are display metadata, not identity.
+ */
+function browserNameOf(browser) {
+  if (!browser) return "";
+  return browser
+    .replace(/\s+v\d+.*$/, "")         // "Chrome v121 on Ubuntu..." -> "Chrome"
+    .replace(/\s+on\s+.*$/, "")        // "Chrome on Ubuntu 22.04"    -> "Chrome"
+    .trim();
+}
+const testKey = (t) => (t.browser ? `${t.name} [${browserNameOf(t.browser)}]` : t.name);
 
 async function resolveReportDir() {
   const argIdx = args.indexOf("--outputDir");

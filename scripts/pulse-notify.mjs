@@ -34,12 +34,28 @@ const has = (f) => args.includes(f);
 
 /** Shell out to curl so TLS handling matches the host keychain behavior. */
 function curlJson(url, opts = {}) {
-  const cmd = ["curl", "-s", "-X", opts.method || "GET", ...["-H", "Accept: application/vnd.github+json"]];
+  const cmd = ["curl", "-s", "--fail-with-body", "-w", "\n%{http_code}", "-X", opts.method || "GET", ...["-H", "Accept: application/vnd.github+json"]];
   for (const [k, v] of Object.entries(opts.headers || {})) cmd.push("-H", `${k}: ${v}`);
   if (opts.body) cmd.push("--data", JSON.stringify(opts.body));
   cmd.push(url);
-  const out = execFileSync(cmd[0], cmd.slice(1), { encoding: "utf-8", maxBuffer: 64 * 1024 * 1024, timeout: 60000 });
-  return out ? JSON.parse(out) : {};
+  // "execFileSync" throws on nonzero curl exit — its message contains the FULL
+  // command line including the Authorization header. Redact before surfacing.
+  let out;
+  try {
+    out = execFileSync(cmd[0], cmd.slice(1), { encoding: "utf-8", maxBuffer: 64 * 1024 * 1024, timeout: 60000 });
+  } catch (e) {
+    throw new Error(`curl ${opts.method || "GET"} ${url} failed: ${String(e.status ?? e.message).slice(0, 200)}`);
+  }
+  const sep = out.lastIndexOf("\n");
+  const body = sep >= 0 ? out.slice(0, sep) : out;
+  const status = parseInt(sep >= 0 ? out.slice(sep + 1) : "0", 10);
+  let parsed = {};
+  try { parsed = body ? JSON.parse(body) : {}; } catch { parsed = { _raw: body.slice(0, 200) }; }
+  if (status >= 400) {
+    const detail = parsed?.message ? ` — ${parsed.message}` : "";
+    throw new Error(`GitHub API ${status}${detail} (${opts.method || "GET"} ${url.split("?")[0]})`);
+  }
+  return parsed;
 }
 
 /** Resolve repo slug from env or origin remote (never logged, never printed). */
@@ -86,7 +102,14 @@ async function doPrComment(dir) {
   const slug = repoSlug();
   let pr = argValue("--pr");
   if (!pr) {
-    pr = process.env.GITHUB_REF_NAME?.match(/#(\d+)/)?.[1] || null;
+    const ref = process.env.GITHUB_REF_NAME || "";
+    // Actions variants: "#123"-style refs (issue_comment), "<n>/merge" (pull_request
+    // workflow), and "<n>/head" (pull_request_target/checkout of PR head).
+    pr =
+      ref.match(/#(\d+)/)?.[1] ||
+      ref.match(/^(\d+)\/merge$/)?.[1] ||
+      ref.match(/^(\d+)\/head$/)?.[1] ||
+      null;
   }
   if (!pr) {
     console.error(chalk.red("pulse-notify: --pr <number> required outside Actions."));
@@ -101,9 +124,18 @@ async function doPrComment(dir) {
   // Match on the marker prefix alone — author "type" is "Bot" only for CI
   // tokens; user-credential comments have user.type "User". The marker is
   // Pulse-specific, so it is the safer key.
-  const existing = curlJson(`${api}/issues/${pr}/comments?per_page=100`, { headers }).find(
-    (c) => c.body?.trim().startsWith(marker)
-  );
+  const existing = await (async () => {
+    // Marker comments can sit beyond the first 100-comment page — page through
+    // (100/page, ordered oldest-newest; a very old Pulse comment needs page 2+).
+    for (let page = 1; page <= 10; page++) {
+      const batch = curlJson(`${api}/issues/${pr}/comments?per_page=100&page=${page}`, { headers });
+      if (!Array.isArray(batch) || batch.length === 0) return undefined;
+      const hit = batch.find((c) => c.body?.trim().startsWith(marker));
+      if (hit) return hit;
+      if (batch.length < 100) return undefined;
+    }
+    return undefined;
+  })();
   if (existing) {
     curlJson(`${api}/issues/comments/${existing.id}`, { method: "PATCH", headers, body: { body } });
     console.log(chalk.green(`pulse-notify: updated PR #${pr} comment ${existing.id}`));
@@ -114,6 +146,12 @@ async function doPrComment(dir) {
 }
 
 async function main() {
+  // A supplied value-option without its operand is a misconfiguration, not a
+  // silent fallback to the default report location.
+  if (has("--outputDir") && argValue("--outputDir") === undefined) {
+    console.error("pulse-notify: --outputDir requires a directory operand");
+    process.exit(2);
+  }
   const dir = argValue("--outputDir") || process.env.PULSE_REPORT_DIR || null;
   if (has("--step-summary")) return doStepSummary(dir);
   if (has("--pr-comment")) return doPrComment(dir);

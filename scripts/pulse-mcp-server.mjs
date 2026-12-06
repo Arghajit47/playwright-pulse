@@ -216,7 +216,37 @@ const effectiveStatus = (t) => t.final_status || t.status;
 /** Stable identity for a test across runs: name + browser (when present).
  *  Two projects/browsers running the same test name stay separate entries;
  *  the human-readable name remains just a display label. */
-const testKey = (t) => (t.browser ? `${t.name} [${t.browser}]` : t.name);
+/**
+ * Stable identity: name + browser NAME (strip " v<version> on <OS>" tails) —
+ * version bumps must not fork a test's history. If Playwright's real test id
+ * (project-scoped, repeatEach-stable) is present, prefer it.
+ */
+function browserNameOf(browser) {
+  if (!browser) return "";
+  return browser
+    .replace(/\s+v\d+.*$/, "")
+    .replace(/\s+on\s+.*$/, "")
+    .trim();
+}
+const testKey = (t) => {
+  // Prefer the reporter's uniqueTestId (project + Playwright test id) when the row
+  // carries it: it distinguishes repeatEach repetitions and project workers natively,
+  // and can never collide with a display name. Legacy rows (id only) keep the
+  // name + browser-name identity.
+  if (t.testId) return t.testId;
+  return t.browser ? `${t.name} [${browserNameOf(t.browser)}]` : t.name;
+};
+/** Merged multi-execution reports keep every repetition row; statusByName must map each
+ *  identity to its LATEST execution (by startTime) — file order is not execution order. */
+function latestExecutions(results) {
+  const m = new Map();
+  for (const t of results || []) {
+    const k = testKey(t);
+    const prev = m.get(k);
+    if (!prev || String(t.startTime || "") > String(prev.startTime || "")) m.set(k, t);
+  }
+  return m;
+}
 
 const flattenEnv = (env) => {
   if (!env) return [];
@@ -310,7 +340,7 @@ async function loadHistoryRuns(dir, maxRuns = 15) {
         failed: run.failed,
         skipped: run.skipped,
         flaky: run.flaky ?? 0,
-        statusByName: new Map((data.results || []).map((t) => [testKey(t), t])),
+        statusByName: latestExecutions(data.results),
       });
     } catch (e) {
       debug(`skipping history file ${ts}: ${e.message}`);
@@ -803,7 +833,12 @@ async function buildImageBlock(dir, shot) {
       }
     }
     const raw = await fs.readFile(abs);
-    return { type: "image", data: raw.toString("base64"), mimeType: "image/png" };
+    // Declare the REAL media type: the reporter preserves JPEG attachments as
+    // JPEG byte-for-byte; mislabeling a small JPEG as image/png makes decoding
+    // clients reject a perfectly good screenshot.
+    const isJpeg = raw[0] === 0xff && raw[1] === 0xd8 && raw[2] === 0xff;
+    const mime = isJpeg ? "image/jpeg" : "image/png";
+    return { type: "image", data: raw.toString("base64"), mimeType: mime };
   } catch (e) {
     debug(`image build failed: ${e.message}`);
     return null;
@@ -933,7 +968,11 @@ async function toolGetTrends(args) {
     const newest = perRun[perRun.length - 1];
     const prev = perRun[perRun.length - 2];
     for (const [key, status] of newest.statusByName) {
-      if (status === "failed" && prev.statusByName.has(key) && effectiveStatus(prev.statusByName.get(key)) !== "failed") {
+      // statusByName stores the raw row status string (archive side) / effective
+      // string (current side). Compare the RESOLVED strings on both sides.
+      const prevRaw = prev.statusByName.get(key);
+      const prevEff = prevRaw ? effectiveStatus(prevRaw) : null;
+      if (status === "failed" && prevEff !== null && prevEff !== "failed" && prevEff !== "skipped") {
         newlyBroken.push(key);
       }
     }
@@ -988,7 +1027,20 @@ async function toolInspectTrace(args) {
   if (attempts.length === 0) {
     return { error: `Test "${test.name}" has no trace. Enable Playwright tracing (use: { trace: 'on-first-retry' }) to record one.` };
   }
-  const request = (args?.attempt && attempts.find((a) => a.attempt === args.attempt)) || attempts[0];
+  let request;
+  if (args?.attempt) {
+    const match = attempts.find((a) => a.attempt === args.attempt);
+    if (!match) {
+      return {
+        error: `Attempt "${args.attempt}" not available for "${test.name}".`,
+        availableAttempts: attempts.map((a) => a.attempt),
+        hint: `The initial attempt is \"initial\"; re-traces are \"retry-1\", \"retry-2\", … (only failed attempts carry traces).`,
+      };
+    }
+    request = match;
+  } else {
+    request = attempts[0];
+  }
   let events;
   try {
     events = await loadTraceEvents(dir, request.path);
@@ -1043,11 +1095,14 @@ async function toolDiagnose(args) {
 
   // 2. Retry drift: did the error change across attempts?
   const retries = test.retryHistory || [];
-  if (retries.length > 1) {
-    const sigs = retries.map((r) => normalizeSignature(r.errorMessage));
+  if (retries.length > 0) {
+    // Attempt layout: the row carries the INITIAL error; retryHistory the re-attempts.
+    // Include the initial attempt so drift = initial vs retries is expressible.
+    const sigs = [normalizeSignature(test.errorMessage), ...retries.map((r) => normalizeSignature(r.errorMessage))]
+      .filter(Boolean);
     const drift = sigs.some((s) => s !== sigs[0]);
     out.retryDrift = {
-      attempts: retries.length,
+      attempts: sigs.length,
       errorChangedBetweenAttempts: drift,
       errors: [...new Set(sigs)].slice(0, 3),
       hint: drift
@@ -1120,14 +1175,18 @@ async function toolCompareRuns(args) {
   if (callArgs?.baselineTimestamp) {
     baseline = history.find((h) => h.timestamp === callArgs.baselineTimestamp) ?? null;
   } else {
+    const snapshotMs = currentTs ? Date.parse(currentTs) : null;
     for (let i = history.length - 1; i >= 0; i--) {
+      // Only archives that are NOT this very run and NOT newer than the report
+      // snapshot qualify as baselines — a later-archived run B must never
+      // masquerade as run A's baseline ("fixed" mirage).
       if (currentTs && history[i].timestamp === currentTs) continue;
+      if (snapshotMs && Date.parse(history[i].timestamp) > snapshotMs) continue;
       baseline = history[i];
       break;
     }
-    // Fall back to the newest archive when the current run has not been
-    // archived yet (or timestamps don't match) — original behavior.
-    if (!baseline) baseline = history[history.length - 1] ?? null;
+    // No valid baseline (only current archive / nothing older): leave null —
+    // same contract as the gate, the callers below handle the empty case.
   }
   if (!baseline) {
     return {
@@ -1283,21 +1342,22 @@ async function toolGetBrief(args) {
       if (g.playbookHint) lines.push(`  ↳ ${g.playbookHint}`);
     }
     lines.push("");
-    // Newly broken for the "what changed" section
-    const cmp = await toolCompareRuns({ _report: report, _dir: dir, args: {} });
-    if (cmp && !cmp.error) {
-      lines.push(`## What changed vs last run`);
-      if (cmp.newlyBroken.length) {
-        lines.push(`**Newly broken (${cmp.newlyBroken.length}):** ${cmp.newlyBroken.slice(0, 6).join(", ")}`);
-      }
-      if (cmp.fixed.length) {
-        lines.push(`**Fixed since last run (${cmp.fixed.length}):** ${cmp.fixed.slice(0, 6).join(", ")}`);
-      }
-      if (cmp.stillBroken.length) {
-        lines.push(`**Still broken (${cmp.stillBroken.length}):** ${cmp.stillBroken.slice(0, 6).join(", ")}`);
-      }
-      lines.push("");
+  }
+  // What-changed runs even on a green run — a recovery (baseline failed,
+  // current passes) is exactly what a green-run brief should celebrate.
+  const cmp = await toolCompareRuns({ _report: report, _dir: dir, args: {} });
+  if (cmp && !cmp.error) {
+    lines.push(`## What changed vs last run`);
+    if (cmp.newlyBroken.length) {
+      lines.push(`**Newly broken (${cmp.newlyBroken.length}):** ${cmp.newlyBroken.slice(0, 6).join(", ")}`);
     }
+    if (cmp.fixed.length) {
+      lines.push(`**Fixed since last run (${cmp.fixed.length}):** ${cmp.fixed.slice(0, 6).join(", ")}`);
+    }
+    if (cmp.stillBroken.length) {
+      lines.push(`**Still broken (${cmp.stillBroken.length}):** ${cmp.stillBroken.slice(0, 6).join(", ")}`);
+    }
+    lines.push("");
   }
   lines.push(`## Suggested next steps`);
   lines.push(counts.failed
@@ -1319,7 +1379,11 @@ export async function buildBriefMarkdown(dirOverride) {
   // the same generation of the report file.
   const reportDir = dirOverride ? path.resolve(dirOverride) : null;
   if (reportDir) {
+    // Same contract as the MCP tool paths: an explicit directory never loses
+    // the configured outputFile (playwright.config), so the notifier reads the
+    // same results.json the gate/report tools read.
     reportDirSetTo(reportDir);
+    await resolveReportFile();
   }
   return await toolGetBrief({});
 }
@@ -1429,7 +1493,7 @@ const TOOLS = [
   {
     name: "pulse_inspect_trace",
     description:
-      "Open the Playwright trace.zip for a test and extract the action timeline from INSIDE the trace — every action (goto, click, fill…) with selector, duration, source line, and the failing action's full error. Accepts attempt='final' (default) or 'retry-N' to inspect a recorded retry attempt. No other reporter reads inside traces for agents.",
+      "Open the Playwright trace.zip for a test and extract a bounded action timeline from INSIDE the trace — up to the first 30 accepted actions (selector, duration, source line) plus up to 5 failing actions with truncated errors. attempt='final' (default, the outcome-determining attempt) or 'retry-N'; unavailable attempts return an error listing what exists. No other reporter reads inside traces for agents.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1527,6 +1591,15 @@ async function handleToolsCall(id, params) {
     return;
   }
   let args = params?.arguments ?? {};
+  // Advertised schema is the contract: reject keys the tool does not declare
+  // (blocks external callers from injecting internal snapshot branches like
+  // _report/_dir or a fake args envelope).
+  const schemaProps = tool.inputSchema?.properties || {};
+  const unknown = Object.keys(args).filter((k) => !(k in schemaProps));
+  if (unknown.length > 0) {
+    errorResponse(id, -32602, `Invalid arguments for "${name}": unknown property(ies) ${unknown.join(", ")}.`);
+    return;
+  }
   try {
     const result = await tool.handler(args);
     if (result && result.error !== undefined && result.error !== null) {
@@ -1766,7 +1839,26 @@ async function main() {
 // Run the MCP loop only when this file IS the entry point — importing the
 // module from CLI emitters (pulse-notify/step-summary) must not start the
 // stdio server or steal the consumer's stdin.
-const isMain = process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url;
+// process.argv[1] can be the node_modules/.bin SYMLINK while import.meta.url is
+// the resolved target — compare both fully resolved (realpath fs) URLs.
+import { realpath as realpathAsync } from "fs/promises";
+async function isEntrypoint() {
+  if (!process.argv[1]) return false;
+  let entryPath = process.argv[1];
+  try {
+    entryPath = await realpathAsync(entryPath);
+  } catch { /* not on disk (rare) — fall through with the raw path */ }
+  if (pathToFileURL(entryPath).href === import.meta.url) return true;
+  // import.meta.url is ALREADY the resolved target for ESM symlinks; still
+  // realpath both sides defensively for non-symlinked direct runs.
+  try {
+    const selfReal = await realpathAsync(new URL(import.meta.url).pathname);
+    return pathToFileURL(entryPath).href === pathToFileURL(selfReal).href;
+  } catch {
+    return false;
+  }
+}
+const isMain = await isEntrypoint();
 if (isMain) {
   main().catch((e) => {
     process.stderr.write(`[pulse-mcp] fatal: ${e.stack}\n`);
