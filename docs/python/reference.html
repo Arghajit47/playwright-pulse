@@ -83,12 +83,27 @@
         <li>
           <a href="demo.html" target="_blank">Live Report Demonstration</a>
         </li>
+        <li>
+          <a href="mcp.html">MCP Server (AI Agents)
+            <img class="new" src="../asset/new.png" alt="new_icon" />
+          </a>
+        </li>
       </ul>
     </nav>
     <div class="overlay" id="overlay"></div>
     <main class="main-content">
       <h1>Changelog</h1>
       <section id="changelog">
+        <h2>Version 1.0.1</h2>
+        <ul>
+          <li><strong>Feature:</strong> Built-in <strong>MCP server</strong> for AI agents — the
+          <code>pulse-mcp</code> console command (or <code>python -m pytest_pulse.mcp_server</code>) exposes 12
+          read-only tools and 3 one-click prompts over stdio JSON-RPC 2.0, zero dependencies. See the
+          <a href="mcp.html">MCP Server (AI Agents)</a> page.</li>
+          <li><strong>Security:</strong> HTML-escaped test metadata in report attributes, pre-escaped embedded JSON
+          in dynamic and static reports, SHA-256 replaces MD5 for fingerprinting, output-directory validation at
+          every CLI entry point, and a same-origin navigation gate in docs search.</li>
+        </ul>
         <h2>Version 1.0.0</h2>
         <ul>
           <li><strong>Fix:</strong> Improved ContextVar propagation to ensure deep-nested steps in Page Objects are
