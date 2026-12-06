@@ -94,6 +94,41 @@
     <main class="main-content">
       <h1>Changelog</h1>
       <section id="changelog">
+        <h2>Version 1.0.2</h2>
+        <ul>
+          <li><strong>Feature:</strong> <code>pulse-gate</code> — CI quality gate: exits 1
+            when a test is newly broken vs the baseline archive, flaky tests exceed
+            <code>--max-flaky</code> (default 0), or a test is slower than its recent median
+            by more than <code>--drift-pct</code> (default 50, over <code>--drift-runs</code> 5).
+            Guards: <code>--require-baseline</code> (exit 2 when no history exists instead of
+            silently passing) and stale-report protection (exit 2 if the report predates the
+            newest archive). Misconfiguration exits 2 so CI can distinguish "policy failed"
+            from "setup broken".</li>
+          <li><strong>Feature:</strong> <code>pulse-gate --history-dir</code> + <code>PULSE_HISTORY_DIR</code> —
+            CI runners are ephemeral; fetch baseline archives (<code>actions/download-artifact</code>,
+            object-store copy, mounted shared volume) and point the gate at them directly
+            (<code>pulse-gate --history-dir ./ci-history</code>); files stay
+            <code>trend-&lt;epoch&gt;.json</code>, read without copying. With no archives: exit 2
+            under <code>--require-baseline</code>, else pass without newly-broken/drift checks.
+            MCP <code>pulse_get_trends</code> honors the same env. The archive <em>writer</em>
+            (<code>generate-trend</code>) is unchanged.</li>
+          <li><strong>Feature:</strong> <code>pulse-notify</code> — CI emitters:
+            <code>--step-summary</code> appends the run brief to
+            <code>$GITHUB_STEP_SUMMARY</code>; <code>--pr-comment</code> posts — and updates,
+            never duplicates — the marker-tagged PR/MR comment (GitHub, GitLab and Bitbucket;
+            provider auto-detected from the origin remote, override with
+            <code>--provider github|gitlab|bitbucket</code>).</li>
+          <li><strong>Feature:</strong> Trends analytics in <code>pulse_get_trends</code>:
+            <code>stabilityScore</code> (0–100 per window), per-test
+            <code>flakeRatePercent</code> (retries <code>failedIn</code> vs flaky
+            <code>flakyIn</code>), cumulative <code>failureLedger</code>, and a
+            <code>runs</code> window (1–15).</li>
+          <li><strong>Feature:</strong> <code>playbookHint</code> on failure groups —
+            signatures classified (timeout, locator, network, assertion, overlay/intercept,
+            navigation, detached) and mapped to remediation strategies, rendered in failure
+            groups and the run brief; unknown signatures honestly yield
+            <code>null</code>.</li>
+        </ul>
         <h2>Version 1.0.1</h2>
         <ul>
           <li><strong>Feature:</strong> Built-in <strong>MCP server</strong> for AI agents — the
