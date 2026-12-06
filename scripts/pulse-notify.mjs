@@ -98,8 +98,11 @@ async function doPrComment(dir) {
   const body = `${marker}\n${await briefTextForCli(dir)}`;
 
   // Find an existing Pulse comment to update instead of spamming duplicates.
+  // Match on the marker prefix alone — author "type" is "Bot" only for CI
+  // tokens; user-credential comments have user.type "User". The marker is
+  // Pulse-specific, so it is the safer key.
   const existing = curlJson(`${api}/issues/${pr}/comments?per_page=100`, { headers }).find(
-    (c) => c.user?.type === "Bot" && c.body?.startsWith(marker)
+    (c) => c.body?.trim().startsWith(marker)
   );
   if (existing) {
     curlJson(`${api}/issues/comments/${existing.id}`, { method: "PATCH", headers, body: { body } });
