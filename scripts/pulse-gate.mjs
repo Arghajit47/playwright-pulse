@@ -23,7 +23,12 @@ let chalk = null;
 try {
   chalk = (await import("chalk")).default;
 } catch {
-  chalk = { red: (s) => s, green: (s) => s, yellow: (s) => s, dim: (s) => s, bold: (s) => s };
+  // Chain-safe no-op fallback (no node_modules / chalk missing): any property
+  // access returns another callable that also nests — chalk.green.bold(...) works.
+  chalk = new Proxy((s) => String(s), {
+    get: (t, prop) => (prop === Symbol.toPrimitive ? () => "" : t[prop] ?? t),
+    apply: (t, _this, args) => String(args[0] ?? ""),
+  });
 }
 
 const args = process.argv.slice(2);
