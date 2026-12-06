@@ -78,6 +78,11 @@
         <li>
           <a href="sharding.html">Sharding</a>
         </li>
+        <li>
+          <a href="mcp.html">MCP Server (AI Agents)
+            <img class="new" src="../asset/new.png" alt="new_icon" />
+          </a>
+        </li>
         <li><a href="comparison.html">Comparison</a></li>
         <li><a href="reference.html" class="active">Changelog</a></li>
         <li><a href="view.html">View Reporter Images</a></li>
@@ -97,6 +102,92 @@
     <main class="main-content">
       <h1>Changelog</h1>
       <section id="changelog">
+        <h2>Version 0.3.6</h2>
+        <ul>
+          <li>
+            <strong>New Feature:</strong>
+            <b>MCP Server (AI Agents)</b>: Playwright Pulse now ships a built-in
+            <b>Model Context Protocol</b> server (<code>pulse-mcp</code>) so AI agents
+            (Cursor, Claude, VS Code, Hermes, or any MCP client) can analyze your test
+            reports conversationally. 12 read-only tools: summaries, test browsing,
+            failure clustering, attachment/screenshot access, trends, trace
+            inspection <em>inside</em> the trace.zip, one-call diagnosis, run comparison,
+            performance analysis, and ready-to-paste standup briefs. Plus 3 one-click
+            prompts (pulse-analyze-failures, pulse-standup-brief, pulse-fix-plan).
+            See the new <a href="mcp.html">MCP Server (AI Agents)</a> page.
+          </li>
+          <li>
+            <strong>New Feature:</strong>
+            <b>pulse-gate — CI quality gate</b>: fails the workflow (exit 1) when a
+            test is <b>newly broken</b> vs the baseline archive, flaky tests exceed
+            <code>--max-flaky</code> (default 0), or a test is slower than its recent
+            median by more than <code>--drift-pct</code> (default 50, over
+            <code>--drift-runs</code> 5). Guards: <code>--require-baseline</code>
+            (exit 2 when no history exists instead of silently passing) and
+            <b>stale-report protection</b> (exit 2 if the report predates the newest
+            archive — the gate refuses to judge the wrong run). Misconfiguration
+            exits 2 so CI can distinguish "policy failed" from "setup broken".
+          </li>
+          <li>
+            <strong>New Feature:</strong>
+            <b>pulse-gate --history-dir / PULSE_HISTORY_DIR</b>: CI runners are
+            ephemeral — fetch your baseline archives (<code>actions/download-artifact</code>,
+            object-store copy, mounted shared volume) and point the gate at them
+            directly (<code>npx pulse-gate --history-dir ./ci-history</code>); files
+            stay <code>trend-&lt;ms&gt;.json</code>, read without copying. With no
+            archives: exit 2 under <code>--require-baseline</code>, else pass without
+            newly-broken/drift checks. The MCP
+            <code>pulse_get_trends</code> honors the same <code>PULSE_HISTORY_DIR</code>
+            env. The archive <em>writer</em> (<code>generate-trend</code>) is unchanged.
+          </li>
+          <li>
+            <strong>New Feature:</strong>
+            <b>pulse-notify — GitHub emitters</b>: <code>--step-summary</code> appends
+            the run brief to <code>$GITHUB_STEP_SUMMARY</code> (renders natively on
+            the Actions run page, zero credentials); <code>--pr-comment</code> posts —
+            and UPDATES, never spams — the marker-tagged brief comment on a PR (dedup
+            matches by Pulse marker prefix; works with both
+            <code>github-actions[bot]</code> CI tokens and user-credential comments).
+          </li>
+          <li>
+            <strong>New Feature:</strong>
+            <b>Trends analytics (MCP)</b>: <code>pulse_get_trends</code> gains
+            <code>stabilityScore</code> (0–100 per window, outcome-weighted), per-test
+            <code>flakeRatePercent</code> (least-trustworthy tests sorted first;
+            retries <code>failedIn</code> vs flaky <code>flakyIn</code>), a cumulative
+            <code>failureLedger</code>, and a <code>runs</code> window (1–15).
+          </li>
+          <li>
+            <strong>New Feature:</strong>
+            <b>playbookHint on failure groups</b>: each failure signature is
+            classified (timeout, locator, network, assertion, overlay/intercept,
+            navigation, detached) and mapped to a remediation strategy, rendered in
+            failure groups and the run brief (<code>↳</code> lines). Unknown
+            signatures honestly yield <code>null</code> rather than invented advice.
+          </li>
+          <li>
+            <strong>New Feature:</strong>
+            <b>Ready-to-paste MCP config snippet</b>: The generate commands now print
+            a ready-to-paste <code>mcpServers</code> JSON snippet (with your resolved
+            output directory) after every report generation, so wiring an agent to
+            your report is a copy-paste.
+          </li>
+          <li>
+            <strong>Security:</strong>
+            In this release, errors surfaced by the <b>AI Fix request flow</b> are
+            inserted into the report as <b>text nodes</b> rather than interpreted
+            as HTML, so AI Fix error strings cannot inject markup into the report.
+          </li>
+          <li>
+            <strong>Dependencies:</strong>
+            <b>Dependency prune + engines >= 20</b>: removed 7 unused dependencies
+            (archiver, class-variance-authority, clsx, d3, date-fns, readable-stream,
+            zod); chalk added directly. <code>engines.node</code> now requires
+            Node.js >= 20.9.0 — <code>sharp</code> sets that floor
+            (sharp 0.35.6 requires >= 20.9.0) and <code>nodemailer</code>
+            requires >= 20.0.0.
+          </li>
+        </ul>
         <h2>Version 0.3.5</h2>
         <ul>
           <li>

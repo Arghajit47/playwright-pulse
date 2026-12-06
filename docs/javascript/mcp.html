@@ -1,0 +1,211 @@
+<!doctype html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="title" content="MCP Server (AI Agents) | Playwright-Pulse (JS/TS)">
+  <meta name="description"
+    content="Wire AI agents (Cursor, Claude, VS Code, Hermes) into your Playwright-Pulse reports with the built-in MCP server — 12 read-only tools covering summaries, failure triage, trace inspection, trends and performance.">
+  <meta name="keywords"
+    content="Playwright, MCP, Model Context Protocol, AI Agents, Cursor, Claude, VS Code, Test Reporting, JavaScript, TypeScript, Playwright-Pulse">
+  <meta name="author" content="Arghajit Singha">
+  <link rel="canonical" href="https://arghajit47.github.io/playwright-pulse/javascript/mcp.html" />
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://arghajit47.github.io/playwright-pulse/javascript/mcp.html">
+  <meta property="og:title" content="MCP Server (AI Agents) | Playwright-Pulse (JS/TS)">
+  <meta property="og:description"
+    content="Wire AI agents into your Playwright-Pulse reports with the built-in MCP server — 12 read-only tools covering summaries, failure triage, trace inspection, trends and performance.">
+  <meta property="og:image" content="https://arghajit47.github.io/playwright-pulse/asset/FullLogo.png">
+  <meta name="twitter:card" content="website">
+  <meta name="twitter:url" content="https://arghajit47.github.io/playwright-pulse/javascript/mcp.html">
+  <meta name="twitter:title" content="MCP Server (AI Agents) | Playwright-Pulse (JS/TS)">
+  <meta name="twitter:description"
+    content="Wire AI agents into your Playwright-Pulse reports with the built-in MCP server — 12 read-only tools covering summaries, failure triage, trace inspection, trends and performance.">
+  <meta name="twitter:image" content="https://arghajit47.github.io/playwright-pulse/asset/FullLogo.png">
+  <title>MCP Server (AI Agents) | Playwright-Pulse (JS/TS)</title>
+  <link rel="icon" href="../asset/logo.png" type="image/png" sizes="32x32" />
+  <link rel="apple-touch-icon" href="../asset/logo.png" />
+  <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="search.css" />
+</head>
+
+<body>
+  <!-- Enhanced Header with Search and Theme Toggle -->
+  <header class="enhanced-header">
+    <div class="header-left">
+      <a href="../index.html">
+        <img src="../asset/FullLogo.png" alt="Playwright Pulse Report Banner" class="header-logo" />
+      </a>
+    </div>
+
+    <div class="header-controls">
+      <div class="search-container">
+        <div class="search-wrapper">
+          <input type="text" class="search-input" id="searchInput" placeholder="Search documentation..."
+            autocomplete="off" />
+          <button class="clear-search" id="clearSearch">×</button>
+          <svg class="search-icon" viewBox="0 0 24 24" fill="currentColor">
+            <path
+              d="M15.5 14h-.79l-.28-.27A6.471 6.471 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z" />
+          </svg>
+        </div>
+        <div class="search-dropdown" id="searchDropdown"></div>
+      </div>
+
+      <button class="theme-toggle" id="themeToggle" aria-label="Toggle theme">
+        <svg class="theme-icon" viewBox="0 0 24 24" fill="currentColor">
+          <path
+            d="M12 18c-3.3 0-6-2.7-6-6s2.7-6 6-6 6 2.7 6 6-2.7 6-6 6zm0-10c-2.2 0-4 1.8-4 4s1.8 4 4 4 4-1.8 4-4-1.8-4-4-4z" />
+          <path d="M12 1l3 3-3 3-3-3 3-3zm0 18l3 3-3 3-3-3 3-3zM6 12l-3-3-3 3 3 3 3-3zm12 0l3-3 3 3-3 3-3-3z" />
+        </svg>
+      </button>
+    </div>
+  </header>
+  <button class="menu-toggle" id="menu-toggle" aria-label="Open navigation menu">
+    ☰
+  </button>
+  <div class="page-wrapper">
+    <nav class="sidebar" id="sidebar">
+      <ul class="sidebar-nav">
+        <li><a href="index.html">Getting Started</a></li>
+        <li><a href="reporters-scripts.html">Reporters & Scripts</a></li>
+        <li><a href="report-features.html">Report Features</a></li>
+        <li>
+          <a href="advanced-usage.html">Advanced Usage</a>
+        </li>
+        <li>
+          <a href="sharding.html">Sharding</a>
+        </li>
+        <li>
+          <a href="mcp.html" class="active">MCP Server (AI Agents)
+            <img class="new" src="../asset/new.png" alt="new_icon" />
+          </a>
+        </li>
+        <li><a href="comparison.html">Comparison</a></li>
+        <li><a href="reference.html">Changelog</a></li>
+        <li><a href="view.html">View Reporter Images</a></li>
+        <li>
+          <a href="demo.html" target="_blank">Live Report Demonstration</a>
+        </li>
+        <li>
+          <a href="https://arghajit47.github.io/playwright-pulse-dashboard/" class="external-link" target="_blank"
+            rel="noopener noreferrer">
+            Pulse Dashboard
+            <img class="new" src="../asset/new.png" alt="new_icon" />
+          </a>
+        </li>
+      </ul>
+    </nav>
+    <div class="overlay" id="overlay"></div>
+    <main class="main-content">
+      <h1>MCP Server (AI Agents)</h1>
+      <section id="mcp">
+        <p>Playwright Pulse ships a built-in <strong>Model Context Protocol</strong> server so AI agents (Cursor,
+          Claude, VS Code, Hermes, or any MCP client) can analyze your test reports conversationally — no more
+          digging through the report folder like a needle in a haystack.</p>
+
+        <h2>Add to your MCP client config</h2>
+        <p>After every report generation, the generate commands print a ready-to-paste <code>mcpServers</code>
+          snippet with your resolved output directory — wiring an agent to your report is a copy-paste.</p>
+        <pre><code>{
+  "mcpServers": {
+    "playwright-pulse": {
+      "command": "npx",
+      "args": ["--yes", "--package", "@arghajit/playwright-pulse-report", "pulse-mcp", "--outputDir", "/absolute/path/to/pulse-report"]
+    }
+  }
+}</code></pre>
+        <p>Omit <code>--outputDir</code> to auto-detect from your <code>playwright.config.ts</code> (or set the
+          <code>PULSE_REPORT_DIR</code> env var).</p>
+
+        <h2>Available tools</h2>
+        <table>
+          <thead>
+            <tr>
+              <th>Tool</th>
+              <th>What it does</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>pulse_get_summary</code></td>
+              <td>Run totals, pass rate, duration, browsers, environments — start here</td>
+            </tr>
+            <tr>
+              <td><code>pulse_list_tests</code></td>
+              <td>Compact test list; filter by status / file / name / browser, paginated</td>
+            </tr>
+            <tr>
+              <td><code>pulse_get_test</code></td>
+              <td>Full detail for one test: error, stack, code snippet, step timeline, stdout/stderr, retry history</td>
+            </tr>
+            <tr>
+              <td><code>pulse_get_failure_groups</code></td>
+              <td>Clusters failures by normalized error signature — "12 failures = 3 unique root causes". Each group carries a <code>playbookHint</code> mapping its class (timeout, locator, network, assertion, overlay/intercept, navigation, detached) to a remediation strategy; unknown signatures yield <code>null</code></td>
+            </tr>
+            <tr>
+              <td><code>pulse_get_attachment</code></td>
+              <td>Lists screenshots/videos/traces with paths; can return the screenshot image itself</td>
+            </tr>
+            <tr>
+              <td><code>pulse_get_trace</code></td>
+              <td>Playwright trace path + the <code>npx playwright show-trace</code> command to open it</td>
+            </tr>
+            <tr>
+              <td><code>pulse_get_trends</code></td>
+              <td>Pass-rate history, <code>stabilityScore</code> (0–100 per window), per-test <code>flakeRatePercent</code> on each flaky test, a cumulative <code>failureLedger</code> (avg failures/run, net status change), tests newly broken in the latest run, <code>runs</code> window parameter (3–15)</td>
+            </tr>
+            <tr>
+              <td><code>pulse_inspect_trace</code></td>
+              <td><strong>Reads inside the trace.zip</strong> — a bounded summary
+                of the first 30 accepted actions with selectors, durations, source
+                lines, and the failing action's error (no pagination parameter;
+                later actions are not returned)</td>
+            </tr>
+            <tr>
+              <td><code>pulse_diagnose</code></td>
+              <td>One-call triage: error evidence + retry-drift (flake indicator) + cross-run recurrence + trace
+                evidence</td>
+            </tr>
+            <tr>
+              <td><code>pulse_compare_runs</code></td>
+              <td>What changed vs the last run: newly broken / fixed / still broken</td>
+            </tr>
+            <tr>
+              <td><code>pulse_get_performance</code></td>
+              <td>Slowest tests & steps, CI time wasted on retries, per-test duration trend ("login got 38% slower")</td>
+            </tr>
+            <tr>
+              <td><code>pulse_get_brief</code></td>
+              <td>Ready-to-paste markdown standup brief of the run, for Slack/email</td>
+            </tr>
+          </tbody>
+        </table>
+
+        <h2>One-click prompts</h2>
+        <p>MCP clients (Claude Desktop, Cursor) can invoke curated workflows directly:</p>
+        <ul>
+          <li><strong>pulse-analyze-failures</strong> — summary → failure groups → diagnose biggest group → recommended
+            fixes</li>
+          <li><strong>pulse-standup-brief</strong> — one call, paste the output into Slack</li>
+          <li><strong>pulse-fix-plan</strong> — prioritized fix plan ordered by impact (count × recurrence)</li>
+        </ul>
+
+        <h2>Typical agent flow</h2>
+        <pre><code>pulse_get_summary
+  → pulse_get_failure_groups
+  → pulse_get_test
+  → pulse_get_attachment (includeImage)
+  → pulse_get_trends</code></pre>
+        <p>The server is <strong>read-only</strong>, reads the report fresh on every call (picks up CI re-runs), and
+          sandboxes all file access to the report directory. Large screenshots are auto-compressed before being
+          returned as image content blocks.</p>
+      </section>
+    </main>
+    <script src="script.js"></script>
+    <script src="search.js"></script>
+  </div>
+</body>
+
+</html>

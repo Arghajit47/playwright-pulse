@@ -80,6 +80,11 @@
         <li>
           <a href="sharding.html">Sharding</a>
         </li>
+        <li>
+          <a href="mcp.html">MCP Server (AI Agents)
+            <img class="new" src="../asset/new.png" alt="new_icon" />
+          </a>
+        </li>
         <li><a href="comparison.html">Comparison</a></li>
         <li><a href="reference.html">Changelog</a></li>
         <li><a href="view.html">View Reporter Images</a></li>
@@ -301,6 +306,91 @@
             <strong>Manual Override:</strong>
             <code>npx generate-email-report -o {YOUR_CUSTOM_REPORT_FOLDER}</code>
             <br /><small style="color: #666">(Overrides config setting)</small>
+          </li>
+        </ul>
+        <h4>pulse-gate</h4>
+        <ul>
+          <li>
+            <strong>Purpose:</strong> CI quality gate. Exits 1 (blocking the
+            workflow) when the run breaches policy: a test newly broken vs the
+            baseline archive, flaky tests over budget, or a test slower than
+            its recent median duration by more than the drift percentage.
+          </li>
+          <li>
+            <strong>Basic Command:</strong> <code>npx pulse-gate</code>
+            <br /><small style="color: #666">(Defaults: --max-flaky 0, --drift-pct 50, --drift-runs 5)</small>
+          </li>
+          <li>
+            <strong>Options:</strong> this is the complete list — all compose
+            freely in one invocation (e.g.
+            <code>npx pulse-gate --history-dir ./ci-history --max-flaky 2 --skip-drift</code>):
+            <ul>
+              <li><code>--outputDir</code> / <code>PULSE_REPORT_DIR</code> — report dir
+              holding <code>playwright-pulse-report.json</code>; default: cwd, then
+              <code>test-results/</code>, <code>playwright-report/</code></li>
+              <li><code>--history-dir &lt;dir&gt;</code> — where to <em>read</em> baseline
+              archives (<code>trend-&lt;ms&gt;.json</code> directly inside: a downloaded CI
+              artifact or mounted/shared volume); default <code>&lt;outputDir&gt;/history</code>;
+              env <code>PULSE_HISTORY_DIR</code> equivalent (also honored by MCP
+              <code>pulse_get_trends</code>); the archive <em>writer</em>
+              (<code>generate-trend</code>) still writes inside the report dir</li>
+              <li><code>--max-flaky N</code> — flake budget (default 0: any flaky test is a breach)</li>
+              <li><code>--drift-pct P</code> — duration drift threshold (default 50): breach
+              when a test's duration exceeds P% of the median of its archived durations</li>
+              <li><code>--drift-runs N</code> — archive window N for that median (clamp 2–15;
+              default 5; &lt;3 samples per test: drift safely skipped with a note)</li>
+              <li><code>--baseline-ts MS</code> — pin the baseline to a specific archive
+              epoch; default: newest archive (the current run's own newest is excluded)</li>
+              <li><code>--skip-drift</code> — turn the drift check off for this run</li>
+              <li><code>--require-baseline</code> — exit 2 hard when no archive exists,
+              instead of silently skipping newly-broken/drift checks</li>
+            </ul>
+          </li>
+          <li>
+            <strong>CI recipe (history between jobs):</strong> CI runners don't keep
+            <code>history/</code> between jobs — fetch your archives first
+            (<code>actions/download-artifact</code> / <code>aws s3 cp</code> / shared volume),
+            then point the gate at them: <code>npx pulse-gate --history-dir ./ci-history</code>.
+            Archives must be named <code>trend-&lt;ms&gt;.json</code>, directly inside that
+            directory; with none, the gate exits 2 under <code>--require-baseline</code>, or
+            passes without newly-broken/drift checks otherwise.
+          </li>
+          <li>
+            <strong>Guards:</strong> stale-report protection — if
+            <code>playwright-pulse-report.json</code> predates the newest trend
+            archive, the gate exits 2 with a regenerate hint rather than
+            judging the wrong run.
+          </li>
+          <li>
+            <strong>CI usage:</strong> run <code>npx pulse-gate</code> directly (a
+            wrapper <code>|| exit 1</code> would mask the gate's exit 2 — CI code 0/1/2
+            must stay distinguishable) as the final workflow step, and publish
+            <code>pulse-notify --step-summary</code> in a <code>if: always()</code> step
+            so the brief appears even when the gate blocks the run. Note the boundary: the step summary carries the <em>run brief</em> (headlines, failure groups, what changed) — it does not re-derive the gate's policy verdicts; the breach reasons are in the gate step's live log output. This is the complete
+            option list; every option composes with every other in a single
+            invocation — <code>npx pulse-gate --help</code> is not wired (binary
+            docs live here), but all flags are documented above.
+          </li>
+        </ul>
+        <h4>pulse-notify</h4>
+        <ul>
+          <li>
+            <strong>Purpose:</strong> GitHub emitters for the run brief (the
+            same markdown the MCP <code>pulse_get_brief</code> produces).
+          </li>
+          <li>
+            <strong>Step summary:</strong>
+            <code>npx pulse-notify --step-summary</code> appends the brief to
+            <code>$GITHUB_STEP_SUMMARY</code> — it renders natively on the
+            Actions run page. Outside Actions it prints the brief instead.
+          </li>
+          <li>
+            <strong>PR comment:</strong>
+            <code>npx pulse-notify --pr-comment [--pr {N}]</code> posts the
+            brief to the pull request and UPDATES the existing Pulse comment
+            (marker-tagged) on subsequent pushes instead of spamming new ones.
+            Auth: <code>GH_TOKEN</code>/<code>GITHUB_TOKEN</code> env, or the
+            host's stored git credential.
           </li>
         </ul>
       </section>

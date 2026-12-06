@@ -16,6 +16,50 @@ _The ultimate Playwright reporter — Interactive dashboard with historical tren
 
 ## **Documentation**: [Pulse Report](https://arghajit47.github.io/playwright-pulse/)
 
+## 🆕 What's New
+
+The latest release turns Pulse from a report you read into a pipeline you can enforce — all features below reuse the run history Pulse already archives, with zero new dependencies.
+
+| Command / Field | What it does |
+|-----------------|--------------|
+| `pulse-gate` | **CI quality gate — blocks the workflow (exit 1)** when: a test is newly broken vs the baseline archive, flaky tests exceed `--max-flaky` (default 0), or a test is `> --drift-pct` (default 50%) slower than its median over the last `--drift-runs` (default 5) archives. Misconfiguration exits 2 so CI can distinguish "policy failed" from "setup broken". |
+| `pulse-notify --step-summary` | Appends the run brief to `$GITHUB_STEP_SUMMARY` — the brief renders natively on the Actions run page. Zero credentials. |
+| `pulse-notify --pr-comment` | Posts — or updates the existing — Pulse brief comment on the PR (no duplicate spam). Auth: `GITHUB_TOKEN` in Actions, stored git credential locally. |
+| `stabilityScore` | Run-window stability 0–100 in `pulse_get_trends` (MCP). |
+| `flakeRatePercent` | Per-test flake rate — the Pareto list of your least trustworthy tests. |
+| `failureLedger` | Cumulative accounting: avg failures/run, net status change across the archived window. |
+| `playbookHint` | Every failure group now maps its signature to a remediation strategy (timeout → poll windows/races, locator → stale selectors, network → reachability/CORS/mocks…). Rendered in the run brief. |
+
+A typical CI tail — enforce, then explain (in two steps so the summary is
+published even when the gate rejects the run, and the gate's exit codes
+0/1/2 are preserved for the pipeline):
+
+\`\`\`yaml
+- name: Quality gate
+  run: npx pulse-gate
+- name: Publish brief
+  if: always()
+  run: npx pulse-notify --step-summary
+\`\`\`
+
+(\`npx pulse-gate && npx pulse-notify --step-summary\` works too, but chaining
+with \`&&\` skips the brief on a policy breach and \`|| exit 1\` masks the gate's
+exit 2 — prefer the two-step form.)
+
+### ⚙️ Opt-in by design — nothing runs automatically
+
+These features **never run on their own**. Your existing flow behaves exactly as before:
+
+1. Tests run → Pulse reporter writes the report (unchanged)
+2. `generate-report` builds the HTML + archives history (unchanged — it fails only if *it* errors, never because a test failed, flaked, or got slow)
+3. Done. No gate, no notifications, no new behavior anywhere — not in the report, the HTML, the email, or CI.
+
+The gate and notify tools only execute when someone explicitly runs their commands (`npx pulse-gate`, `npx pulse-notify …`). Locally, `pulse-gate` just prints *why* it blocked and returns an error code — it changes nothing else. In CI, it affects the pipeline **only if you add it as a workflow step yourself**.
+
+Ordering matters and is safe: **the report is always generated first; the gate never blocks generation** — it runs as a final quality decision *after* the report exists, and fails the pipeline (marks the workflow red), not the report.
+
+Why opt-in rather than default? A gate with default budgets would suddenly fail CI for teams who never asked for enforcement. Every threshold is configurable (`--max-flaky`, `--drift-pct`, `--drift-runs`, `--skip-drift`), and misconfiguration exits 2 — so the only way the gate "becomes an issue" is if the user chooses to run it, then tunes it to taste.
+
 ## Available Scripts
 
 The project provides these utility commands:
@@ -28,8 +72,18 @@ The project provides these utility commands:
 | `generate-trend`       | Analyzes historical trends in test results                                  |
 | `generate-email-report`| Generates email-friendly report versions                                    |
 | `send-email`           | Generates email-friendly report versions & Distributes report via email                                               |
+| `pulse-gate`           | CI quality gate — exits 1 on newly-broken vs baseline, flake budget (`--max-flaky`), or duration drift (`--drift-pct`); `--history-dir` reads archives from anywhere (CI artifact / mounted volume; env `PULSE_HISTORY_DIR`), `--skip-drift`, `--baseline-ts`, `--require-baseline`; stale-report guard exits 2. Complete option list — all flags compose in one call |
+| `pulse-notify`         | GitHub emitters: `--step-summary` appends the run brief to $GITHUB_STEP_SUMMARY; `--pr-comment` posts/updates the brief on the PR (marker-keyed, never duplicated) |
 
-Run with `npm run <command>`
+Run the binaries with npx (`npx pulse-gate`, `npx pulse-notify …`) after installing the package; this repo's manifest also exposes convenience npm scripts — `npm run gate`, `npm run notify:summary`.
+
+**CI history between jobs** (both `pulse-gate` and MCP `pulse_get_trends`): runner disks are
+ephemeral — fetch your archives first (`actions/download-artifact`, object-store copy, or a
+mounted shared volume) and point the reader at them with `npx pulse-gate --history-dir ./ci-history`
+(or `PULSE_HISTORY_DIR` env). Files must be named `trend-<ms>.json`, directly inside that
+directory; with none, gate exits 2 under `--require-baseline`, or passes without
+newly-broken/drift checks otherwise. The archive writer (`generate-trend`) still writes
+inside the report dir — only the reader moved.
 
 ## 🛠️ How It Works
 
@@ -159,6 +213,62 @@ The dashboard includes AI-powered test analysis that provides:
 - Failure pattern recognition
 - Suggested optimizations
 
+## 🔌 MCP Server (AI Agents)
+
+Playwright Pulse ships a built-in **Model Context Protocol** server so AI agents (Cursor, Claude, VS Code, Hermes, or any MCP client) can analyze your test reports conversationally — no more digging through the report folder like a needle in a haystack.
+
+### 1. Add to your MCP client config
+
+```json
+{
+  "mcpServers": {
+    "playwright-pulse": {
+      "command": "npx",
+      "args": ["--yes", "--package", "@arghajit/playwright-pulse-report", "pulse-mcp", "--outputDir", "/absolute/path/to/pulse-report"]
+    }
+  }
+}
+```
+
+Omit `--outputDir` to auto-detect from your `playwright.config.ts` (or set the `PULSE_REPORT_DIR` env var).
+
+### 2. Available tools
+
+| Tool                       | What it does                                                                                          |
+|----------------------------|--------------------------------------------------------------------------------------------------------|
+| `pulse_get_summary`        | Run totals, pass rate, duration, browsers, environments — start here                                    |
+| `pulse_list_tests`         | Compact test list; filter by status / file / name / browser, paginated                                 |
+| `pulse_get_test`           | Full detail for one test: error, stack, code snippet, step timeline, stdout/stderr, retry history      |
+| `pulse_get_failure_groups` | Clusters failures by normalized error signature — "12 failures = 3 unique root causes"                  |
+| `pulse_get_attachment`     | Lists screenshots/videos/traces with paths; can return the screenshot image itself                     |
+| `pulse_get_trace`          | Playwright trace path + the `npx playwright show-trace` command to open it                              |
+| `pulse_get_trends`         | Pass-rate history, consistently flaky tests, tests newly broken in the latest run                       |
+| `pulse_inspect_trace`      | **Reads inside the trace.zip**: up to the first 30 timeline actions (selectors, durations, source lines) plus a capped failure list ending in the failing action's error — no other reporter does this for agents |
+| `pulse_diagnose`           | One-call triage: error evidence + retry-drift (flake indicator) + cross-run recurrence + trace evidence  |
+| `pulse_compare_runs`       | What changed vs the last run: newly broken / fixed / still broken                                       |
+| `pulse_get_performance`    | Slowest tests & steps, CI time wasted on retries, per-test duration trend ("login got 38% slower")      |
+| `pulse_get_brief`          | Ready-to-paste markdown standup brief of the run, for Slack/email                                       |
+
+### 3. One-click prompts
+
+MCP clients (Claude Desktop, Cursor) can invoke curated workflows directly:
+
+- **pulse-analyze-failures** — summary → failure groups → diagnose biggest group → recommended fixes
+- **pulse-standup-brief** — one call, paste the output into Slack
+- **pulse-fix-plan** — prioritized fix plan ordered by impact (count × recurrence)
+
+### 4. Typical agent flow
+
+```
+pulse_get_summary  →  pulse_get_failure_groups  →  pulse_get_test  →  pulse_get_attachment (includeImage)  →  pulse_get_trends
+```
+
+The server is **read-only**, reads the report fresh on every call (picks up CI re-runs), and sandboxes all file access to the report directory. Large screenshots are auto-compressed before being returned as image content blocks.
+
+### 5. After every report generation
+
+The generate commands now print a ready-to-paste `mcpServers` config snippet with your resolved output directory, so wiring an agent to your report is a copy-paste.
+
 ## 📧 Send Report to Mail
 
 The `send-email` CLI wraps the full email flow:
@@ -277,7 +387,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 18
+          node-version: 20
       - run: npm ci
       - run: npx playwright install --with-deps
       - run: npx playwright test --shard=${{ matrix.shard }}/${{ strategy.job-total }}
@@ -296,7 +406,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 18
+          node-version: 20
       - run: npm ci
 
       # Download all shard artifacts to a single directory

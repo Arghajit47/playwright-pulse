@@ -1,5 +1,32 @@
 # 📜 Changelog
 
+## **Version 0.3.6**
+
+**🚀 Update Highlights**
+
+- **✨ New: CI enforcement + agent-grade analytics (all opt-in)**:
+  - **`pulse-gate` — CI quality gate**: fails the workflow (exit 1) when a test is **newly broken** vs the baseline archive, flaky tests exceed `--max-flaky` (default 0), or a test is slower than its recent median by more than `--drift-pct` (default 50%, over `--drift-runs` 5). Guards: `--require-baseline` (exit 2 when no history exists instead of silently passing), **stale-report protection** (exit 2 if `playwright-pulse-report.json` predates the newest archive — the gate refuses to judge the wrong run). Misconfiguration exits 2 so CI can distinguish "policy failed" from "setup broken". Fully opt-in — nothing runs automatically; the report is always generated first.
+  - **`pulse-gate --history-dir` + `PULSE_HISTORY_DIR` — CI history no longer needs to live inside the report dir**: runner disks are ephemeral; fetch your baseline archives (`actions/download-artifact`, object-store copy, mounted shared volume) and point the gate at them directly (`npx pulse-gate --history-dir ./ci-history`). Files stay `trend-<ms>.json`, read from that directory without copying. With no archives: exit 2 under `--require-baseline`, else pass without newly-broken/drift checks. The MCP `pulse_get_trends` honors the same `PULSE_HISTORY_DIR` env (trends across the fetched archives). The archive *writer* (`generate-trend`) is unchanged and still writes inside the report dir — only the reader moved.
+  - **`pulse-notify` — GitHub emitters**: `--step-summary` appends the run brief to `$GITHUB_STEP_SUMMARY` (renders natively on the Actions run page, zero credentials); `--pr-comment` posts — and UPDATES, never spams — the marker-tagged brief comment on a PR (dedup matches by Pulse marker prefix; works with both `github-actions[bot]` CI tokens and user-credential comments). Auth: `GITHUB_TOKEN` in Actions, stored git credential locally.
+  - **Trends analytics in `pulse_get_trends` (MCP)**: `stabilityScore` (0–100 per window, outcome-weighted), per-test `flakeRatePercent` (Pareto-sorted list of the least trustworthy tests; counts retries `failedIn` vs flaky `flakyIn`), cumulative `failureLedger` (windowRuns, avgFailuresPerRun, net status change).
+  - **`playbookHint` on failure groups**: each failure signature is classified (timeout, locator, network, assertion, overlay/intercept, navigation, detached) and mapped to a remediation strategy, rendered in failure groups and the run brief (`↳` lines). Unknown signatures honestly yield `null` rather than invented advice.
+
+**🚀 Previously in 0.3.6**
+
+- **⚠️ Breaking**: **Node >=20 now required** (was >=18). nodemailer 7.x — shipped in 0.3.5 — carries 18 unpatched HIGH-severity advisories (SMTP command injection, CRLF injection, SSRF, DoS), and the patched line (nodemailer 10) requires Node >=20; sharp 0.35 likewise requires >=20.9. Node 18 reached end-of-life in April 2025, and current @playwright/test releases require Node >=20 too. Users on Node 18 should stay on 0.3.5 or upgrade Node.
+
+- **🔒 Security**:
+  - **XSS fix in AI Fix error path**: Error messages from the AI analysis feature are no longer injected via `innerHTML`; the error summary is now built with safe DOM APIs (`createElement`/`textContent`) in all generated HTML reports and both bundled docs report samples.
+  - **Docs search hardening**: The documentation search (javascript + python pages) now uses a strict allowlist of internal pages, sanitized anchor IDs, and origin/pathname validation before navigation, replacing the previous blocklist-based URL check.
+
+- **🔧 Improvements**:
+  - **Built-in MCP server for AI agents**: New `pulse-mcp` bin exposes the report as 12 Model Context Protocol tools + 3 one-click prompts (`pulse-analyze-failures`, `pulse-standup-brief`, `pulse-fix-plan`). Agents can analyze runs, cluster failures by root cause, inspect the action timeline INSIDE Playwright trace.zips (hand-rolled ZIP/trace parser — no Playwright dependency needed at analysis time), view screenshots as image blocks, compare runs (newly broken / fixed), detect flaky tests and duration regressions, and generate ready-to-paste standup briefs — conversationally instead of digging through the report folder. Zero new dependencies; read-only; all file access sandboxed to the report directory. Report generation now prints a ready-to-paste `mcpServers` snippet with the resolved outputDir.
+  - **Dependency prune**: Removed unused direct dependencies (archiver, class-variance-authority, d3, date-fns, readable-stream, zod) that were shipped to consumers but never imported, slimming the install tree.
+  - **chalk is now a real dependency**: `terminal-logo.mjs` (used by every bin command) statically imports chalk, which previously arrived only transitively — a clean install could crash all CLI commands with `ERR_MODULE_NOT_FOUND`. Pinned to the ESM-compatible v5 line.
+  - **Dependency upgrades**: archiver removed entirely (sendReport.mjs no longer zips); highcharts 12.5→12.6.2, nodemailer 7→10.6.3, sharp 0.34.5→0.35.6, zod 3→4 (subsequently removed as unused); minimatch override 10→11.
+
+**🚀 Previous Releases**
+
 ## **Version 0.3.5**
 
 **🚀 Update Highlights**
