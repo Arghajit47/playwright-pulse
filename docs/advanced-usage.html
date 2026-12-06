@@ -1,397 +1,299 @@
 <!doctype html>
 <html lang="en">
-  <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Advanced Usage - Playwright Pulse Report</title>
-    <link rel="icon" href="./asset/logo.png" type="image/png" sizes="32x32" />
-    <link rel="apple-touch-icon" href="./asset/logo.png" />
-    <link rel="stylesheet" href="styles.css" />
-    <link rel="stylesheet" href="search.css" />
-  </head>
-  <body>
-    <!-- Enhanced Header with Search and Theme Toggle -->
-    <header class="enhanced-header">
-      <div class="header-left">
-        <img
-          src="./asset/FullLogo.png"
-          alt="Playwright Pulse Report Banner"
-          class="header-logo"
-        />
-      </div>
 
-      <div class="header-controls">
-        <div class="search-container">
-          <div class="search-wrapper">
-            <input
-              type="text"
-              class="search-input"
-              id="searchInput"
-              placeholder="Search documentation..."
-              autocomplete="off"
-            />
-            <button class="clear-search" id="clearSearch">×</button>
-            <svg class="search-icon" viewBox="0 0 24 24" fill="currentColor">
-              <path
-                d="M15.5 14h-.79l-.28-.27A6.471 6.471 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z"
-              />
-            </svg>
-          </div>
-          <div class="search-dropdown" id="searchDropdown"></div>
-        </div>
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="title" content="Advanced Usage | Playwright-Pulse (Python)">
+  <meta name="description"
+    content="Explore advanced configuration for Pytest-Pulse. Learn how to handle parallel execution, custom metadata, and AI-driven insights for Python testing.">
+  <meta name="keywords"
+    content="Playwright, Python, Pytest, Advanced Usage, Configuration, Test Reporting, Playwright-Pulse">
+  <meta name="author" content="Arghajit Singha">
+  <link rel="canonical" href="https://arghajit47.github.io/playwright-pulse/advanced-usage.html" />
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://arghajit47.github.io/playwright-pulse/advanced-usage.html">
+  <meta property="og:title" content="Advanced Usage | Playwright-Pulse (Python)">
+  <meta property="og:description"
+    content="Explore advanced configuration for Pytest-Pulse. Learn how to handle parallel execution and custom metadata.">
+  <meta property="og:image" content="https://arghajit47.github.io/playwright-pulse/asset/FullLogo.png">
+  <meta name="twitter:card" content="website">
+  <meta name="twitter:url" content="https://arghajit47.github.io/playwright-pulse/advanced-usage.html">
+  <meta name="twitter:title" content="Advanced Usage | Playwright-Pulse (Python)">
+  <meta name="twitter:description"
+    content="Explore advanced configuration for Pytest-Pulse. Learn how to handle parallel execution and custom metadata.">
+  <meta name="twitter:image" content="https://arghajit47.github.io/playwright-pulse/asset/FullLogo.png">
+  <title>Advanced Usage | Playwright-Pulse (Python)</title>
+  <link rel="icon" href="./asset/logo.png" type="image/png" sizes="32x32" />
+  <link rel="apple-touch-icon" href="./asset/logo.png" />
+  <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="search.css" />
+</head>
 
-        <button class="theme-toggle" id="themeToggle" aria-label="Toggle theme">
-          <svg class="theme-icon" viewBox="0 0 24 24" fill="currentColor">
+<body data-theme="light">
+  <!-- Enhanced Header with Search and Theme Toggle -->
+  <header class="enhanced-header">
+    <div class="header-left">
+      <a href="index.html">
+        <img src="./asset/FullLogo.png" alt="Pytest Pulse Report Banner" class="header-logo" />
+      </a>
+    </div>
+
+    <div class="header-controls">
+      <div class="search-container">
+        <div class="search-wrapper">
+          <input type="text" class="search-input" id="searchInput" placeholder="Search documentation..."
+            autocomplete="off" />
+          <button class="clear-search" id="clearSearch">×</button>
+          <svg class="search-icon" viewBox="0 0 24 24" fill="currentColor">
             <path
-              d="M12 18c-3.3 0-6-2.7-6-6s2.7-6 6-6 6 2.7 6 6-2.7 6-6 6zm0-10c-2.2 0-4 1.8-4 4s1.8 4 4 4 4-1.8 4-4-1.8-4-4-4z"
-            />
-            <path
-              d="M12 1l3 3-3 3-3-3 3-3zm0 18l3 3-3 3-3-3 3-3zM6 12l-3-3-3 3 3 3 3-3zm12 0l3-3 3 3-3 3-3-3z"
-            />
+              d="M15.5 14h-.79l-.28-.27A6.471 6.471 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z" />
           </svg>
-        </button>
+        </div>
+        <div class="search-dropdown" id="searchDropdown"></div>
       </div>
-    </header>
-    <button
-      class="menu-toggle"
-      id="menu-toggle"
-      aria-label="Open navigation menu"
-    >
-      <svg viewBox="0 0 24 24" width="24" height="24" fill="currentColor">
-        <path d="M3 18h18v-2H3v2zm0-5h18v-2H3v2zm0-7v2h18V6H3z" />
-      </svg>
-    </button>
-    <div class="page-wrapper">
-      <nav class="sidebar" id="sidebar">
-        <ul class="sidebar-nav">
-          <li><a href="index.html">Getting Started</a></li>
-          <li><a href="reporters-scripts.html">Reporters & Scripts</a></li>
-          <li><a href="report-features.html">Report Features</a></li>
-          <li>
-            <a href="advanced-usage.html" class="active">Advanced Usage</a>
-          </li>
-          <li>
-            <a href="sharding.html">Sharding</a>
-          </li>
-          <li>
-            <a href="mcp.html">MCP Server (AI Agents)
-              <img class="new" src="./asset/new.png" alt="new_icon" />
-            </a>
-          </li>
-          <li><a href="comparison.html">Comparison</a></li>
-          <li><a href="reference.html">Changelog</a></li>
-          <li><a href="view.html">View Reporter Images</a></li>
-          <li>
-            <a href="demo.html" target="_blank">Live Report Demonstration</a>
-          </li>
-          <li>
-            <a
-              href="https://arghajit47.github.io/playwright-pulse-dashboard/"
-              class="external-link"
-              target="_blank"
-              rel="noopener noreferrer"
-            >
-              Pulse Dashboard
-              <img class="new" src="./asset/new.png" alt="new_icon" />
-            </a>
-          </li>
-        </ul>
-      </nav>
-      <div class="overlay" id="overlay"></div>
-      <main class="main-content">
-        <h1>Advanced Usage</h1>
-        <section id="advanced-config">
-          <h2>Full Configuration</h2>
-          <span>
-            The reporter can be configured with the following options in your
-            <code>playwright.config.ts</code>:
-          </span>
-          <div class="table-container">
-            <table>
-              <thead>
-                <tr>
-                  <th>Option</th>
-                  <th>Type</th>
-                  <th>Default</th>
-                  <th>Description</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr>
-                  <td><code>outputDir</code></td>
-                  <td><code>string</code></td>
-                  <td><code>'pulse-report'</code></td>
-                  <td>
-                    The directory where all report assets will be saved.
-                    <br /><br />
-                    <span style="color: #2196f3; font-weight: 500"
-                      >✨ Available in v0.3.0 and later:</span
-                    >
-                    All CLI scripts now automatically read this value - no need
-                    to pass <code>-o</code> manually!
-                  </td>
-                </tr>
-                <tr>
-                  <td><code>logo</code></td>
-                  <td><code>string</code></td>
-                  <td><code>undefined</code></td>
-                  <td>
-                    <span style="color: #2196f3; font-weight: 500"
-                      >✨ Available in v0.3.5 and later:</span
-                    >
-                    A local file path to an image to be used as the report logo instead of the default Pulse logo.
-                  </td>
-                </tr>
-                <tr>
-                  <td><code>reportDescription</code></td>
-                  <td><code>string</code></td>
-                  <td><code>undefined</code></td>
-                  <td>
-                    <span style="color: #2196f3; font-weight: 500"
-                      >✨ Available in v0.3.5 and later:</span
-                    >
-                    A description of the report to be displayed in the report header.
-                  </td>
-                </tr>
-                <tr>
-                  <td><code>resetOnEachRun</code></td>
-                  <td><code>boolean</code></td>
-                  <td><code>true</code></td>
-                  <td>
-                    If <code>false</code>, the reporter will merge results from
-                    sequential runs in the same job.
-                  </td>
-                </tr>
-              </tbody>
-            </table>
-          </div>
-          <h2>Config customizations</h2>
-          <img
-            src="./asset/config.png"
-            alt="Config customizations"
-            style="width: 100%; margin-bottom: 1.5rem; border-radius: 8px"
-          />
-        </section>
 
-        <section id="advanced-ci">
-          <h2>CI/CD Workflow (Non Sharding)</h2>
-          <div class="ci-buttons">
-            <button onclick="showCode('github', event)" class="active">
-              GitHub Actions
-            </button>
-            <button onclick="showCode('gitlab', event)">GitLab CI/CD</button>
-            <button onclick="showCode('jenkins', event)">Jenkins</button>
-          </div>
-          <div id="github-code" class="code-container">
-            <pre><code class="language-yaml"># .github/workflows/playwright.yml
-name: Playwright Tests
-on:
-  push:
-    branches: [ main, master ]
-  pull_request:
-    branches: [ main, master ]
+      <button class="theme-toggle" id="themeToggle" aria-label="Toggle theme">
+        <svg class="theme-icon" viewBox="0 0 24 24" fill="currentColor">
+          <path
+            d="M12 18c-3.3 0-6-2.7-6-6s2.7-6 6-6 6 2.7 6 6-2.7 6-6 6zm0-10c-2.2 0-4 1.8-4 4s1.8 4 4 4 4-1.8 4-4-1.8-4-4-4z" />
+          <path d="M12 1l3 3-3 3-3-3 3-3zm0 18l3 3-3 3-3-3 3-3zM6 12l-3-3-3 3 3 3 3-3zm12 0l3-3 3 3-3 3-3-3z" />
+        </svg>
+      </button>
+    </div>
+  </header>
+  <button class="menu-toggle" id="menu-toggle" aria-label="Open navigation menu">
+    <svg viewBox="0 0 24 24" width="24" height="24" fill="currentColor">
+      <path d="M3 18h18v-2H3v2zm0-5h18v-2H3v2zm0-7v2h18V6H3z" />
+    </svg>
+  </button>
+  <div class="page-wrapper">
+    <nav class="sidebar" id="sidebar">
+      <ul class="sidebar-nav">
+        <li><a href="index.html">Getting Started</a></li>
+        <li><a href="reporters-scripts.html">Reporters & Scripts</a></li>
+        <li><a href="report-features.html">Report Features</a></li>
+        <li>
+          <a href="advanced-usage.html" class="active">Advanced Usage</a>
+        </li>
+        <li>
+          <a href="sharding.html">Sharding</a>
+        </li>
+        <li>
+          <a href="mcp.html">MCP Server (AI Agents)
+            <img class="new" src="./asset/new.png" alt="new_icon" />
+          </a>
+        </li>
+        <li><a href="comparison.html">Comparison</a></li>
+        <li><a href="reference.html">Changelog</a></li>
+        <li><a href="view.html">View Reporter Images</a></li>
+        <li>
+          <a href="demo.html" target="_blank">Live Report Demonstration</a>
+        </li>
+      </ul>
+    </nav>
+    <div class="overlay" id="overlay"></div>
+    <main class="main-content">
+      <h1>Advanced Usage</h1>
+      <section id="advanced-config">
+        <h2>Full Configuration</h2>
+        <p>
+          Configure the reporter via <code>pytest.ini</code> or command line arguments:
+        </p>
+        <div class="table-container">
+          <table>
+            <thead>
+              <tr>
+                <th>CLI Argument</th>
+                <th>pytest.ini Key</th>
+                <th>Default</th>
+                <th>Description</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><code>--pulse-output-dir</code></td>
+                <td><code>pulse_output_dir</code></td>
+                <td><code>'pulse-report'</code></td>
+                <td>Root directory for all report assets.</td>
+              </tr>
+              <tr>
+                <td><code>--pulse-logo</code></td>
+                <td><code>pulse_logo</code></td>
+                <td><code>None</code></td>
+                <td>Local path to a custom logo image.</td>
+              </tr>
+              <tr>
+                <td><code>--pulse-description</code></td>
+                <td><code>pulse_description</code></td>
+                <td><code>None</code></td>
+                <td>Custom text to display in the report header.</td>
+              </tr>
+              <tr>
+                <td><code>--pulse-reset-on-each-run</code></td>
+                <td><code>pulse_reset_on_each_run</code></td>
+                <td><code>True</code></td>
+                <td>If False, merges results from multiple <code>pytest</code> calls in the same directory.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section id="step-recording">
+        <h2>Step Recording Guide</h2>
+        <p>
+          Pytest Pulse Report allows you to break down complex tests into logical, named steps. This significantly
+          improves report readability and helps identify exactly where a test failed.
+        </p>
+        <p>
+          You can implement steps using either a <strong>static decorator</strong> or a <strong>context
+            manager</strong>.
+        </p>
+
+        <h3>1. The <code>@step</code> Decorator</h3>
+        <p>
+          The most efficient way to record steps, especially within Page Object Models (POM). It automatically handles
+          the step lifecycle and supports deep nesting.
+        </p>
+        <ul>
+          <li><strong>Zero Fixture Boilerplate:</strong> No need to pass a <code>pulse_step</code> fixture into your
+            methods.</li>
+          <li><strong>Clean POMs:</strong> Keeps your Page Objects readable and focused on logic.</li>
+        </ul>
+        <pre><code class="language-python">from pytest_pulse import step
+
+class LoginPage:
+    def __init__(self, page):
+        self.page = page
+
+    @step("Login to Application")
+    def login(self, username, password):
+        self.enter_credentials(username, password)
+        self.submit_form()
+
+    @step("Enter Credentials")
+    def enter_credentials(self, username, password):
+        self.page.fill("#user", username)
+        self.page.fill("#pass", password)
+
+    @step("Submit Login Form")
+    def submit_form(self):
+        self.page.click("#login-button")</code><button class="copy-button">Copy</button></pre>
+
+        <h3>2. The <code>pulse_step</code> Context Manager</h3>
+        <p>
+          Ideal for wrapping specific blocks of code directly inside your test functions or for ad-hoc step creation.
+        </p>
+        <pre><code class="language-python">from pytest_pulse import pulse_step
+
+def test_checkout_flow(page):
+    with pulse_step("Search for Product"):
+        page.fill("[placeholder='Search']", "iPhone 15")
+        page.press("[placeholder='Search']", "Enter")
+
+    with pulse_step("Add to Cart"):
+        page.click("text=Add to cart")
+        
+    with pulse_step("Verify Cart"):
+        assert page.is_visible(".cart-count")</code><button class="copy-button">Copy</button></pre>
+
+        <div class="note"
+          style="border-left: 4px solid #4CAF50; padding: 15px; margin: 20px 0; border-radius: 4px; background: rgba(76, 175, 80, 0.05);">
+          <strong>💡 Pro Tip:</strong> You can nest decorators and context managers interchangeably. The reporter will
+          automatically build the correct hierarchy in the dashboard.
+        </div>
+      </section>
+
+      <section id="advanced-ci">
+        <h2>CI/CD Workflow</h2>
+        <div class="ci-buttons">
+          <button onclick="showCode('github', event)" class="active">GitHub Actions</button>
+          <button onclick="showCode('gitlab', event)">GitLab CI/CD</button>
+        </div>
+        <div id="github-code" class="code-container">
+          <pre><code class="language-yaml"># .github/workflows/pytest.yml
+name: Pytest Tests
+on: [push, pull_request]
+
 jobs:
   test:
-    timeout-minutes: 60
     runs-on: ubuntu-latest
     steps:
     - uses: actions/checkout@v4
-    - uses: actions/setup-node@v4
+    - name: Set up Python
+      uses: actions/setup-python@v5
       with:
-        node-version: lts/*
+        python-version: '3.14'
     - name: Install dependencies
-      run: npm ci
-    - name: Install Playwright Browsers
-      run: npx playwright install --with-deps
-    - name: Run Playwright tests
-      run: npm run test
+      run: |
+        pip install pytest-pulse-report playwright
+        playwright install --with-deps
+    - name: Run tests
+      run: pytest
+    - name: Generate Report
+      run: generate-pulse-report
     - uses: actions/upload-artifact@v4
       if: always()
       with:
-        name: playwright-report
-        path: playwright-report/
-        retention-days: 30</code><button class="copy-button">Copy</button></pre>
-          </div>
-          <div id="gitlab-code" class="code-container" style="display: none">
-            <pre><code class="language-yaml"># .gitlab-ci.yml
-stages:
-  - test
-
-tests:
-  # Using the official Playwright image is the equivalent of "runs-on: ubuntu" + "setup-node" + "install browsers"
-  # Replace 'v1.48.0' with the version matching your package.json
-  image: mcr.microsoft.com/playwright:v1.48.0-jammy
-  
-  stage: test
-  timeout: 1h  # Matches "timeout-minutes: 60"
-  
-  # Cache node_modules to speed up runs (optional but recommended)
-  cache:
-    key: $CI_COMMIT_REF_SLUG
-    paths:
-      - node_modules/
-
+        name: pulse-report
+        path: pulse-report/</code><button class="copy-button">Copy</button></pre>
+        </div>
+        <div id="gitlab-code" class="code-container" style="display: none">
+          <pre><code class="language-yaml"># .gitlab-ci.yml
+test:
+  image: python:3.14
   script:
-    - npm ci
-    - npx playwright install --with-deps # Ensures specific browser versions needed are present
-    - npm run test
-
+    - pip install pytest-pulse-report playwright
+    - playwright install --with-deps
+    - pytest
+    - generate-pulse-report
   artifacts:
-    when: always  # Matches "if: always()"
+    when: always
     paths:
-      - playwright-report/
-    expire_in: 30 days # Matches "retention-days: 30"
+      - pulse-report/</code><button class="copy-button">Copy</button></pre>
+        </div>
+      </section>
 
-  # Logic to trigger on branches main/master and Merge Requests
-  rules:
-    - if: $CI_PIPELINE_SOURCE == 'merge_request_event'
-    - if: $CI_COMMIT_BRANCH == 'main'
-    - if: $CI_COMMIT_BRANCH == 'master'</code><button class="copy-button">Copy</button></pre>
-          </div>
-          <div id="jenkins-code" class="code-container" style="display: none">
-            <pre><code class="language-groovy">// Jenkinsfile
-pipeline {
-    agent {
-        // Equivalent to "runs-on: ubuntu-latest" with setup-node pre-applied
-        docker {
-            image 'mcr.microsoft.com/playwright:v1.48.0-jammy' 
-            // 'reuseNode true' ensures the workspace is preserved
-            args '-u root' 
-        }
-    }
+      <section id="sequential-run">
+        <h2>Handling Sequential Test Runs</h2>
+        <p>
+          To accumulate results from multiple <code>pytest</code> commands into a single report, disable
+          <code>reset_on_each_run</code>.
+        </p>
+        <pre><code class="language-ini"># pytest.ini
+[pytest]
+addopts = --pulse-report --pulse-no-reset</code><button class="copy-button">Copy</button></pre>
+        <p>
+          This will store individual run data in <code>pulse-results/</code> and automatically merge them into the
+          master JSON on each run.
+        </p>
+      </section>
 
-    options {
-        // Matches "timeout-minutes: 60"
-        timeout(time: 60, unit: 'MINUTES')
-    }
+      <section id="severity-level">
+        <h2>Test Severity Levels</h2>
+        <p>
+          Categorize your tests using the <code>pulse_severity</code> marker:
+        </p>
+        <pre><code class="language-python">import pytest
 
-    triggers {
-        // Jenkins usually relies on Webhooks for PRs/Pushes, 
-        // but this enables polling if you don't have hooks setup.
-        pollSCM('*/5 * * * *') 
-    }
+@pytest.mark.pulse_severity("Critical")
+def test_payment_gateway():
+    # Critical business logic
+    pass
 
-    stages {
-        stage('Install Dependencies') {
-            steps {
-                sh 'npm ci'
-            }
-        }
+@pytest.mark.pulse_severity("Minor")
+def test_ui_typo():
+    # Low priority fix
+    pass</code><button class="copy-button">Copy</button></pre>
+        <p>
+          The dashboard will display a breakdown of these levels in the summary charts.
+        </p>
+      </section>
+    </main>
+  </div>
+  <script src="search.js"></script>
+  <script src="script.js"></script>
+</body>
 
-        stage('Install Playwright Browsers') {
-            steps {
-                sh 'npx playwright install --with-deps'
-            }
-        }
-
-        stage('Run Tests') {
-            steps {
-                // Matches "npm run test"
-                sh 'npm run test'
-            }
-        }
-    }
-
-    post {
-        always {
-            // Matches "if: always()" + artifact upload
-            // The allowEmptyArchive prevents failure if the report wasn't generated
-            archiveArtifacts artifacts: 'playwright-report/**', allowEmptyArchive: true, fingerprint: true
-        }
-    }
-}</code><button class="copy-button">Copy</button></pre>
-          </div>
-        </section>
-
-        <section id="sequential-run">
-          <h2>Handling Sequential Test Runs</h2>
-          <span
-            >By default, the reporter will overwrite the
-            `playwright-pulse-report.json` file on each new test run. This is
-            usually what we want. However, if we run tests sequentially in the
-            same job, like this:</span
-          >
-          <div id="run-execution" class="code-container">
-            <pre><code class="language-javascript">npx playwright test test1.spec.ts && npx playwright test test2.spec.ts</code><button class="copy-button">Copy</button></pre>
-          </div>
-          <span
-            >By default, In this above scenario, the report from test1 will be
-            lost. To solve this, you can use the resetOnEachRun option.</span
-          >
-          <div id="run-execution" class="code-container">
-            <pre><code class="language-javascript"># playwright.config.ts
-
-
-import { defineConfig } from "@playwright/test";
-import * as path from "path";
-              
-// Define where the final report JSON and HTML should go
-const PULSE_REPORT_DIR = path.resolve(__dirname, "pulse-report"); // Example: a directory in your project root
-              
-export default defineConfig({
-  reporter: [
-    ["list"],
-    [
-      "@arghajit/playwright-pulse-report",
-      {
-        outputDir: PULSE_REPORT_DIR,
-        // Add this option
-        resetOnEachRun: false, // Default is true
-      },
-    ],
-  ],
-  // ...
-});</code><button class="copy-button">Copy</button></pre>
-          </div>
-          <strong>How it works when resetOnEachRun: false:</strong><br /><br />
-          <span>
-            - On the first run, it saves report-1.json to a
-            pulse-report/pulse-results directory and creates the main
-            playwright-pulse-report.json from it.</span
-          ><br />
-          <span>
-            - On the second run, it saves report-2.json to the same
-            directory.</span
-          ><br />
-          <span>
-            - It then automatically reads both report-1.json and report-2.json,
-            merges them, and updates the main playwright-pulse-report.json with
-            the combined results.</span
-          ><br /><br />
-          <strong
-            ><i
-              >This ensures your final report is always a complete summary of
-              all sequential test runs.</i
-            ></strong
-          >
-        </section>
-
-        <section id="severity-level">
-          <h2>Test Severity Levels</h2>
-          <span style="color: #2196f3; font-weight: 500"
-            >✨ Available in v0.3.1 and later:</span
-          >
-          <span
-            >By default, pulse report marks all the test cases as "Medium"
-            severity, but user can add custom severity level to the test cases
-            by using the pulse.severity() [Available severity levels: <b>Minor</b>,
-            <b>Low</b>, <b>Medium</b>, <b>High</b>, <b>Critical</b>], like below:</span
-          >
-          <div id="run-execution" class="code-container">
-            <pre><code class="language-javascript">// example.spec.ts/js file
-
-import { pulse } from "@arghajit/playwright-pulse-report"; // Add this import statement in the test file
-
-
-test("test case name", async ({ page }) => {
-  pulse.severity("High"); // Add this line before the test case
-  // Add your test case code here
-});</code><button class="copy-button">Copy</button></pre>
-          </div>
-        </section>
-      </main>
-    </div>
-    <script src="search.js"></script>
-    <script src="script.js"></script>
-  </body>
 </html>
