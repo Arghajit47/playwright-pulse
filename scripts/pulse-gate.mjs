@@ -31,7 +31,9 @@ function argValue(flag) {
 }
 const MAX_FLAKY = parseInt(argValue("--max-flaky") ?? "0", 10);
 const DRIFT_PCT = parseFloat(argValue("--drift-pct") ?? "50");
-const DRIFT_RUNS = Math.min(Math.max(parseInt(argValue("--drift-runs") ?? "5", 10), 2), 15);
+// Keep the raw request for reporting; clamp only what the checks actually use.
+const DRIFT_RUNS_RAW = parseInt(argValue("--drift-runs") ?? "5", 10);
+const DRIFT_RUNS = Math.min(Math.max(DRIFT_RUNS_RAW, 2), 15);
 const BASELINE_TS = argValue("--baseline-ts");
 const SKIP_DRIFT = args.includes("--skip-drift");
 
@@ -71,6 +73,28 @@ async function main() {
     console.error(chalk.red("pulse-gate: report contains no test results."));
     process.exit(2);
   }
+
+  // Stale-report guard: the gate must judge THIS run, not a leftover report
+  // from an earlier invocation. If the report predates the newest archive the
+  // answer it would give is about the wrong run — refuse rather than misjudge.
+  const reportMtime = (await fs.stat(reportPath)).mtimeMs;
+  const REQUIRE_BASELINE = args.includes("--require-baseline");
+  let maxAgeNote = null;
+  try {
+    const historyDir = path.join(dir, "pulse-history");
+    const archiveTs = (await fs.readdir(historyDir))
+      .filter((f) => f.startsWith(HISTORY_FILE_PREFIX) && f.endsWith(".json"))
+      .map((f) => parseInt(f.slice(HISTORY_FILE_PREFIX.length, -5), 10))
+      .filter((n) => !isNaN(n));
+    if (archiveTs.length > 0) {
+      const latest = Math.max(...archiveTs);
+      if (reportMtime < latest) {
+        console.error(chalk.red("pulse-gate: STALE REPORT — playwright-pulse-report.json predates the newest trend archive."));
+        console.error(chalk.dim("Regenerate the report (npx generate-report) before gating, or the gate judges the wrong run."));
+        process.exit(2);
+      }
+    }
+  } catch { /* no history dir yet — nothing to compare against */ }
 
   const breaches = [];
   const notes = [];
@@ -120,7 +144,15 @@ async function main() {
       breaches.push(`${newlyBroken.length} newly broken vs baseline: ${newlyBroken.slice(0, 8).join(", ")}${newlyBroken.length > 8 ? " …" : ""}`);
     }
   } else {
-    notes.push("no baseline archive found — newlyBroken check skipped");
+    // No baseline available. By default this degrades gracefully (note only);
+    // --require-baseline turns the missing foundation into a hard stop, for
+    // pipelines where an ungated newlyBroken check is worse than no gate.
+    const msg = "no baseline archive found — newlyBroken check skipped (run generate-trend to enable)";
+    if (REQUIRE_BASELINE) {
+      console.error(chalk.red("pulse-gate: --require-baseline set but no baseline archive exists in pulse-history/."));
+      process.exit(2);
+    }
+    notes.push(msg);
   }
 
   // ---- 2. flake budget ----
@@ -128,8 +160,17 @@ async function main() {
   if (flakyCount > MAX_FLAKY) {
     breaches.push(`${flakyCount} flaky test(s) exceed the budget (${MAX_FLAKY}): ${results.filter((t) => effectiveStatus(t) === "flaky").map(testKey).slice(0, 8).join(", ")}`);
   }
+  // Cold-start warning: a brand-new gate on a suite with existing flake will
+  // block immediately and push teams to disable it. Warn while passing so the
+  // tightening path (raise budget → fix flake → lower budget) stays visible.
+  if (breaches.length === 0 && flakyCount > 0 && flakyCount <= MAX_FLAKY && MAX_FLAKY < flakyCount + 5) {
+    notes.push(`${flakyCount}/${MAX_FLAKY} flaky budget used — consider fixing the flaky tests, then lowering (--max-flaky) stepwise`);
+  }
 
   // ---- 3. duration drift vs median of last N archives ----
+  if (DRIFT_RUNS_RAW !== DRIFT_RUNS) {
+    notes.push(`--drift-runs ${DRIFT_RUNS_RAW} clamped to ${DRIFT_RUNS} (allowed 2–15)`);
+  }
   if (!SKIP_DRIFT && history.length > 0) {
     const recent = history.filter((ts) => ts !== currentTs).slice(-DRIFT_RUNS);
     const medians = new Map(); // key -> median ms

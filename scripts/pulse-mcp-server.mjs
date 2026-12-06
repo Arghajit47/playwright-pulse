@@ -870,13 +870,14 @@ async function toolGetTrends(args) {
 
   // Flaky: tests present in >=2 runs with mixed outcomes (keyed by stable
   // identity = name + browser, so "login [chromium]" never mixes with firefox)
-  const appearance = new Map(); // testKey -> { failed: n, ok: n, total: n, sampleName: str }
+  const appearance = new Map(); // testKey -> { failed: n, ok: n, flaky: n, total: n, sampleName: str }
   for (const r of perRun) {
     for (const [key, status] of r.statusByName) {
-      if (!appearance.has(key)) appearance.set(key, { failed: 0, ok: 0, total: 0, sampleName: key.split(/\s+\[/)[0] });
+      if (!appearance.has(key)) appearance.set(key, { failed: 0, ok: 0, flaky: 0, total: 0, sampleName: key.split(/\s+\[/)[0] });
       const a = appearance.get(key);
       a.total++;
       if (status === "failed") a.failed++;
+      else if (status === "flaky") a.flaky++;
       else a.ok++;
     }
   }
@@ -884,16 +885,17 @@ async function toolGetTrends(args) {
   let totalOutcomeObs = 0, totalFailedObs = 0;
   for (const [key, a] of appearance) {
     totalOutcomeObs += a.total;
-    totalFailedObs += a.failed;
-    if (a.total >= 2 && a.failed > 0 && a.ok > 0) {
+    totalFailedObs += a.failed + a.flaky; // instability = failed AND flaky outcomes
+    if (a.total >= 2 && (a.failed > 0 || a.flaky > 0) && a.ok > 0) {
       flakyTests.push({
         name: a.sampleName,
         identity: key,
         failedIn: a.failed,
+        flakyIn: a.flaky,
         ofLastRuns: a.total,
         // Flake rate: share of recent runs where this identity misbehaved
         // (failed or flaky) — the Pareto number teams act on.
-        flakeRatePercent: Math.round(((a.failed + (a.flaky || 0)) / a.total) * 1000) / 10,
+        flakeRatePercent: Math.round(((a.failed + a.flaky) / a.total) * 1000) / 10,
       });
     }
   }
