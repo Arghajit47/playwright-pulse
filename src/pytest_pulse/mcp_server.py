@@ -747,6 +747,11 @@ def brief_text_for_cli(output_dir=None) -> str:
             OUTPUT_DIR = Path(output_dir).resolve()
             _cache.update({"path": None, "mtime": None, "data": None})
         report = _load_report()
+        if report is None:
+            raise SystemExit(
+                "pulse-notify: no pytest-pulse-report.json found in "
+                f"{OUTPUT_DIR} — run generate-report first"
+            )
         return t_brief(report, None)["text"]
     finally:
         OUTPUT_DIR = old_dir
