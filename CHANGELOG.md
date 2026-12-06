@@ -4,6 +4,14 @@
 
 **🚀 Update Highlights**
 
+- **✨ New: CI enforcement + agent-grade analytics (all opt-in)**:
+  - **`pulse-gate` — CI quality gate**: fails the workflow (exit 1) when a test is **newly broken** vs the baseline archive, flaky tests exceed `--max-flaky` (default 0), or a test is slower than its recent median by more than `--drift-pct` (default 50%, over `--drift-runs` 5). Guards: `--require-baseline` (exit 2 when no history exists instead of silently passing), **stale-report protection** (exit 2 if `playwright-pulse-report.json` predates the newest archive — the gate refuses to judge the wrong run). Misconfiguration exits 2 so CI can distinguish "policy failed" from "setup broken". Fully opt-in — nothing runs automatically; the report is always generated first.
+  - **`pulse-notify` — GitHub emitters**: `--step-summary` appends the run brief to `$GITHUB_STEP_SUMMARY` (renders natively on the Actions run page, zero credentials); `--pr-comment` posts — and UPDATES, never spams — the marker-tagged brief comment on a PR (dedup matches by Pulse marker prefix; works with both `github-actions[bot]` CI tokens and user-credential comments). Auth: `GITHUB_TOKEN` in Actions, stored git credential locally.
+  - **Trends analytics in `pulse_get_trends` (MCP)**: `stabilityScore` (0–100 per window, outcome-weighted), per-test `flakeRatePercent` (Pareto-sorted list of the least trustworthy tests; counts retries `failedIn` vs flaky `flakyIn`), cumulative `failureLedger` (windowRuns, avgFailuresPerRun, net status change).
+  - **`playbookHint` on failure groups**: each failure signature is classified (timeout, locator, network, assertion, overlay/intercept, navigation, detached) and mapped to a remediation strategy, rendered in failure groups and the run brief (`↳` lines). Unknown signatures honestly yield `null` rather than invented advice.
+
+**🚀 Previously in 0.3.6**
+
 - **⚠️ Breaking**: **Node >=20 now required** (was >=18). nodemailer 7.x — shipped in 0.3.5 — carries 18 unpatched HIGH-severity advisories (SMTP command injection, CRLF injection, SSRF, DoS), and the patched line (nodemailer 10) requires Node >=20; sharp 0.35 likewise requires >=20.9. Node 18 reached end-of-life in April 2025, and current @playwright/test releases require Node >=20 too. Users on Node 18 should stay on 0.3.5 or upgrade Node.
 
 - **🔒 Security**:

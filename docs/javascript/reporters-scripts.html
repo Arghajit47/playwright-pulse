@@ -327,7 +327,14 @@
             <code>--drift-runs 10</code>,
             <code>--baseline-ts {ISO}</code> (pin the baseline archive),
             <code>--skip-drift</code>,
+            <code>--require-baseline</code> (exit 2 instead of silently passing when no history exists yet),
             <code>--outputDir</code> / <code>PULSE_REPORT_DIR</code>.
+          </li>
+          <li>
+            <strong>Guards:</strong> stale-report protection — if
+            <code>playwright-pulse-report.json</code> predates the newest trend
+            archive, the gate exits 2 with a regenerate hint rather than
+            judging the wrong run.
           </li>
           <li>
             <strong>CI usage:</strong>

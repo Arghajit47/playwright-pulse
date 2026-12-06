@@ -142,7 +142,7 @@
             </tr>
             <tr>
               <td><code>pulse_get_failure_groups</code></td>
-              <td>Clusters failures by normalized error signature — "12 failures = 3 unique root causes"</td>
+              <td>Clusters failures by normalized error signature — "12 failures = 3 unique root causes". Each group carries a <code>playbookHint</code> mapping its class (timeout, locator, network, assertion, overlay/intercept, navigation, detached) to a remediation strategy; unknown signatures yield <code>null</code></td>
             </tr>
             <tr>
               <td><code>pulse_get_attachment</code></td>
@@ -154,7 +154,7 @@
             </tr>
             <tr>
               <td><code>pulse_get_trends</code></td>
-              <td>Pass-rate history, <code>stabilityScore</code> (0–100 per window), per-test <code>flakeRatePercent</code> on each flaky test, a cumulative <code>failureLedger</code> (avg failures/run, net status change), tests newly broken in the latest run</td>
+              <td>Pass-rate history, <code>stabilityScore</code> (0–100 per window), per-test <code>flakeRatePercent</code> on each flaky test, a cumulative <code>failureLedger</code> (avg failures/run, net status change), tests newly broken in the latest run, <code>runs</code> window parameter (3–15)</td>
             </tr>
             <tr>
               <td><code>pulse_inspect_trace</code></td>
