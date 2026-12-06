@@ -228,13 +228,23 @@
             <strong>Basic Command:</strong> <code>pulse-gate</code>
           </li>
           <li>
-            <strong>Options:</strong> <code>--max-flaky 2</code>, <code>--drift-pct 40</code>, <code>--drift-runs 10</code>, <code>--history-dir</code> (read archives from any directory — downloaded CI artifact, mounted/shared volume; files named <code>trend-*.json</code> directly inside; env <code>PULSE_HISTORY_DIR</code> works too), <code>--baseline-ts</code>, <code>--skip-drift</code>, <code>--require-baseline</code> (hard-stop when no baseline archive exists), <code>--outputDir</code>.
+            <strong>Options:</strong> this is the complete list — all compose freely in one invocation (e.g. <code>pulse-gate --history-dir ./ci-history --max-flaky 2 --skip-drift</code>):
+            <ul>
+              <li><code>--outputDir / -o</code> — report dir holding <code>playwright-pulse-report.json</code>; default: cwd, then <code>test-results/</code>, <code>pytest-report/</code>, <code>pulse-report/</code></li>
+              <li><code>--history-dir &lt;dir&gt;</code> — where to <em>read</em> baseline archives (<code>trend-*.json</code> directly inside: a downloaded CI artifact or mounted/shared volume); default <code>&lt;outputDir&gt;/history</code>; env <code>PULSE_HISTORY_DIR</code> equivalent (also honored by MCP <code>pulse_get_trends</code>); the archive <em>writer</em> (<code>generate-trend</code>) still writes inside the report dir</li>
+              <li><code>--max-flaky N</code> — flake budget (default 0: any flaky test is a breach)</li>
+              <li><code>--drift-pct P</code> — duration drift threshold (default 50): breach when a test's duration exceeds P% of the median of its archived durations</li>
+              <li><code>--drift-runs N</code> — archive window N for that median (clamp 2–15; default 5; &lt;3 samples per test: drift safely skipped with a note)</li>
+              <li><code>--baseline-ts MS</code> — pin the baseline to a specific archive epoch; default: newest archive (the current run's own newest is excluded)</li>
+              <li><code>--skip-drift</code> — turn the drift check off for this run (useful on cold runners where histories come from a different machine class)</li>
+              <li><code>--require-baseline</code> — instead of silently skipping newly-broken/drift when no archive exists, exit 2 hard (recommended once your pipeline is set up)</li>
+            </ul>
           </li>
           <li>
             <strong>Guards:</strong> refuses a report older than the newest archive (STALE REPORT, exit 2) — regenerate before gating; drift needs ≥3 archived samples per test (median of less is noise, noted and skipped).
           </li>
           <li>
-            <strong>Verdicts:</strong> <code>pulse-gate: PASS — N tests, M flaky, gate policy satisfied</code> or <code>pulse-gate: BLOCKED — K policy breach(es)</code>; wire it as a CI step <em>after</em> report generation. Opt-in by design — nothing runs automatically.
+            <strong>Verdicts:</strong> <code>pulse-gate: PASS — N tests, M flaky, gate policy satisfied</code> or <code>pulse-gate: BLOCKED — K policy breach(es)</code>; wire it as a CI step <em>after</em> report generation. Opt-in by design — nothing runs automatically. This is the complete option list; every option composes with every other in a single invocation. <code>pulse-gate --help</code> documents each flag with its default and behavior.
           </li>
         </ul>
         <h4>pulse-notify</h4>

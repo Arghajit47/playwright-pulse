@@ -174,6 +174,8 @@ def test_checkout(page, pulse_step):
 
 All commands accept `--outputDir / -o` flag.
 
+These are the complete option lists — every flag composes with every other in a single invocation (e.g. `pulse-gate --history-dir ./ci-history --max-flaky 2 --skip-drift`). Full per-flag text: `pulse-gate --help`.
+
 CI runs don't keep `history/` between jobs: fetch your archives first (downloaded CI artifact / mounted shared volume) and point the gate at them with `pulse-gate --history-dir <dir>` (or `PULSE_HISTORY_DIR` env — MCP `pulse_get_trends` honors it too). Archives must be named `trend-<epoch>.json`, directly inside that directory; with none, gate exits 2 under `--require-baseline`, else passes without newly-broken/drift checks.
 
 ---
