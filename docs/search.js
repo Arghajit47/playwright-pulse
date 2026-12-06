@@ -22,6 +22,7 @@ class GlobalSearchManager {
       { file: "reporters-scripts.html", title: "Reporters & Scripts", category: "scripts" },
       { file: "report-features.html", title: "Report Features", category: "features" },
       { file: "advanced-usage.html", title: "Advanced Usage", category: "advanced" },
+      { file: "mcp.html", title: "MCP Server (AI Agents)", category: "advanced" },
       { file: "comparison.html", title: "Comparison", category: "comparison" },
       { file: "reference.html", title: "Reference", category: "reference" }
     ];
