@@ -81,7 +81,7 @@ async function main() {
   const REQUIRE_BASELINE = args.includes("--require-baseline");
   let maxAgeNote = null;
   try {
-    const historyDir = path.join(dir, "pulse-history");
+    const historyDir = path.join(dir, "history");
     const archiveTs = (await fs.readdir(historyDir))
       .filter((f) => f.startsWith(HISTORY_FILE_PREFIX) && f.endsWith(".json"))
       .map((f) => parseInt(f.slice(HISTORY_FILE_PREFIX.length, -5), 10))
@@ -100,7 +100,7 @@ async function main() {
   const notes = [];
 
   // ---- history ----
-  const historyDir = path.join(dir, "pulse-history");
+  const historyDir = path.join(dir, "history");
   let history = [];
   try {
     history = (await fs.readdir(historyDir))
@@ -149,7 +149,7 @@ async function main() {
     // pipelines where an ungated newlyBroken check is worse than no gate.
     const msg = "no baseline archive found — newlyBroken check skipped (run generate-trend to enable)";
     if (REQUIRE_BASELINE) {
-      console.error(chalk.red("pulse-gate: --require-baseline set but no baseline archive exists in pulse-history/."));
+      console.error(chalk.red("pulse-gate: --require-baseline set but no baseline archive exists in history/."));
       process.exit(2);
     }
     notes.push(msg);
