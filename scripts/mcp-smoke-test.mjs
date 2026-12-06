@@ -6,24 +6,29 @@
  */
 import { spawn } from "child_process";
 import * as zlib from "zlib";
+import { fileURLToPath } from "url";
+import { StringDecoder } from "string_decoder";
+import * as os from "os";
+import * as path from "path";
 
-const SERVER = new URL("../scripts/pulse-mcp-server.mjs", import.meta.url).pathname.replace(/^\/private/, "");
-const REPORT_DIR = "/tmp/pulse-mcp-e2e";
+const SERVER = fileURLToPath(new URL("../scripts/pulse-mcp-server.mjs", import.meta.url));
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function main() {
-  // 1. Fresh report dir with a rich fixture
-  await prepareFixture();
+  // 1. Fresh isolated report dir with a rich fixture (unique per run)
+  const { REPORT_DIR, cleanup } = await prepareFixture();
 
   const child = spawn("node", [SERVER, "--outputDir", REPORT_DIR], {
     stdio: ["pipe", "pipe", "pipe"],
   });
 
   let buf = "";
+  const decoder = new StringDecoder("utf8"); // UTF-8 chars split across chunks stay intact
   const responses = new Map(); // id -> response object
+  const protocolViolations = []; // non-JSON bytes on stdout
   child.stdout.on("data", (chunk) => {
-    buf += chunk.toString();
+    buf += decoder.write(chunk);
     let idx;
     while ((idx = buf.indexOf("\n")) !== -1) {
       const line = buf.slice(0, idx).trim();
@@ -32,7 +37,10 @@ async function main() {
       try {
         const msg = JSON.parse(line);
         if (msg.id !== undefined) responses.set(msg.id, msg);
-      } catch {}
+      } catch {
+        // stdout is reserved for JSON-RPC frames — anything else is a protocol violation
+        protocolViolations.push(line.slice(0, 120));
+      }
     }
   });
   child.stderr.on("data", (d) => process.stderr.write(`[srv] ${d}`));
@@ -60,6 +68,8 @@ async function main() {
   let r = await call({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "smoke", version: "0" } } });
   check("initialize returns serverInfo", r.result?.serverInfo?.name === "playwright-pulse-mcp", JSON.stringify(r).slice(0, 200));
   check("initialize has tools capability", r.result?.capabilities?.tools !== undefined);
+  check("initialize advertises prompts capability", r.result?.capabilities?.prompts !== undefined, JSON.stringify(r.result?.capabilities || {}));
+  check("initialize negotiates requested version", r.result?.protocolVersion === "2025-06-18", `got ${r.result?.protocolVersion}`);
   send({ jsonrpc: "2.0", method: "notifications/initialized" });
 
   // --- tools/list ---
@@ -129,9 +139,19 @@ async function main() {
   const t4 = JSON.parse(r.result?.content?.[0]?.text || "{}");
   r = await call({ jsonrpc: "2.0", id: 12, method: "tools/call", params: { name: "pulse_get_attachment", arguments: { testId: "t4", kind: "file" } } });
   const t4att = JSON.parse(r.result?.content?.[0]?.text || "{}");
-  check("traversal attempt: refused or empty", (t4att.attachments || []).every((a) => !a.error || a.path === undefined) && (t4att.attachments || []).length > 0 ? (t4att.attachments || []).some((a) => /Refusing|outside/.test(a.error || "")) : true, JSON.stringify(t4att).slice(0, 400));
-  // t4's attachment path is "../../etc/passwd" -> must be refused
-  check("traversal: refused with message", (t4att.attachments || []).some((a) => /Refusing to read outside/.test(a.error || "")), JSON.stringify(t4att).slice(0, 400));
+  // t4's attachment path is "../../etc/passwd" -> exactly one refusal entry:
+  // the raw un-resolved input is echoed back, a refusal message present, and
+  // NO resolved absolute path or size leaks to the agent.
+  const refusal = (t4att.attachments || [])[0];
+  check(
+    "traversal: exactly one refusal, raw path only",
+    (t4att.attachments || []).length === 1 &&
+      !!refusal &&
+      /Refusing to read outside/.test(refusal.error || "") &&
+      refusal.path === "../../etc/passwd" &&
+      refusal.size === undefined,
+    JSON.stringify(t4att).slice(0, 400)
+  );
 
   // --- trace ---
   r = await call({ jsonrpc: "2.0", id: 13, method: "tools/call", params: { name: "pulse_get_trace", arguments: { testId: "t3" } } });
@@ -146,16 +166,17 @@ async function main() {
   check("trends: runSummaries length 2", trends.runs?.length === 2);
   const flakyNames = (trends.flakyTests || []).map((f) => f.name);
   check("trends: flaky test detected (payment)", flakyNames.includes("payment fails gracefully"), JSON.stringify(flakyNames));
-  check("trends: newlyBroken has login", (trends.newlyBrokenInLatestRun || []).includes("login flow works"), JSON.stringify(trends.newlyBrokenInLatestRun));
+  check("trends: newlyBroken has login", (trends.newlyBrokenInLatestRun || []).some((k) => k.startsWith("login flow works")), JSON.stringify(trends.newlyBrokenInLatestRun));
 
   // --- prompts ---
   r = await call({ jsonrpc: "2.0", id: 15, method: "prompts/list" });
   const promptNames = (r.result?.prompts || []).map((p) => p.name);
   check("prompts/list has 3", promptNames.length === 3, JSON.stringify(promptNames));
   check("prompts: analyze-failures present", promptNames.includes("pulse-analyze-failures"));
-  r = await call({ jsonrpc: "2.0", id: 16, method: "prompts/get", params: { name: "pulse-fix-plan", arguments: { hours: "2" } } });
+  r = await call({ jsonrpc: "2.0", id: 16, method: "prompts/get", params: { name: "pulse-fix-plan", arguments: { hours: "2h15m" } } });
   const fixPlanText = r.result?.messages?.[0]?.content?.text || "";
-  check("prompts/get: template substituted", fixPlanText.includes("2"), fixPlanText.slice(0, 100));
+  check("prompts/get: template substituted", fixPlanText.includes("2h15m"), fixPlanText.slice(0, 100));
+  check("prompts/get: placeholder absent", !fixPlanText.includes("{{hours}}"));
   check("prompts/get: references pulse_get_failure_groups", /pulse_get_failure_groups/.test(fixPlanText));
   r = await call({ jsonrpc: "2.0", id: 17, method: "prompts/get", params: { name: "nonexistent" } });
   check("prompts/get unknown: -32602", r.error?.code === -32602);
@@ -179,8 +200,8 @@ async function main() {
   // --- compare_runs (baseline = most recent history run: login failed there, payment passed) ---
   r = await call({ jsonrpc: "2.0", id: 20, method: "tools/call", params: { name: "pulse_compare_runs", arguments: {} } });
   const cmp = JSON.parse(r.result?.content?.[0]?.text || "{}");
-  check("compare_runs: newlyBroken=[payment]", (cmp.newlyBroken || []).includes("payment fails gracefully"), JSON.stringify(cmp).slice(0, 400));
-  check("compare_runs: fixed=[login]", (cmp.fixed || []).includes("login flow works"));
+  check("compare_runs: newlyBroken=[payment]", (cmp.newlyBroken || []).some((k) => k.startsWith("payment fails gracefully")), JSON.stringify(cmp).slice(0, 400));
+  check("compare_runs: fixed=[login]", (cmp.fixed || []).some((k) => k.startsWith("login flow works")));
   check("compare_runs: stillBroken empty", (cmp.stillBroken || []).length === 0);
   r = await call({ jsonrpc: "2.0", id: 21, method: "tools/call", params: { name: "pulse_compare_runs", arguments: { baselineTimestamp: "1999-01-01T00:00:00.000Z" } } });
   check("compare_runs: bad baseline errors", JSON.parse(r.result?.content?.[0]?.text || "{}").error !== undefined);
@@ -210,6 +231,10 @@ async function main() {
   }
 
   child.kill();
+  await cleanup();
+  // stdout carries ONLY JSON-RPC frames — any non-JSON line (config execution
+  // leakage, debug prints) is a protocol violation and must fail the smoke run.
+  check("stdout protocol: no violations", protocolViolations.length === 0, JSON.stringify(protocolViolations.slice(0, 3)));
   console.log(`\n=== ${passed} passed, ${failed} failed ===`);
   process.exit(failed ? 1 : 0);
 }
@@ -218,7 +243,12 @@ async function prepareFixture() {
   const fs = await import("fs/promises");
   const path = await import("path");
 
-  /** Minimal deflate ZIP writer (mirrors what real Playwright traces use). */
+  // Unique temp dir per run — parallel invocations never collide, and cleanup
+  // in finally only ever removes the directory this run created.
+  const REPORT_DIR = await fs.mkdtemp(path.join(os.tmpdir(), "pulse-mcp-e2e-"));
+  const cleanup = async () => fs.rm(REPORT_DIR, { recursive: true, force: true });
+
+  /** Minimal deflate ZIP writer with valid CRC-32 and consistent headers. */
   const buildZip = (files) => {
     const chunks = [];
     const central = [];
@@ -227,10 +257,10 @@ async function prepareFixture() {
       const raw = Buffer.from(content);
       const data = zlib.deflateRawSync(raw);
       const nameBuf = Buffer.from(name);
-      const crc = 0; // our reader doesn't validate CRC
+      const crc = zlib.crc32(raw) >>> 0; // valid CRC — fixture independent of our reader
       const local = Buffer.alloc(30);
       local.writeUInt32LE(0x04034b50, 0);
-      local.writeUInt16LE(0, 6);
+      local.writeUInt16LE(20, 6); // version needed: 2.0 (deflate)
       local.writeUInt16LE(0, 8);
       local.writeUInt16LE(8, 10); // method: deflate
       local.writeUInt32LE(crc, 14);
@@ -242,8 +272,8 @@ async function prepareFixture() {
 
       const cd = Buffer.alloc(46);
       cd.writeUInt32LE(0x02014b50, 0);
-      cd.writeUInt16LE(0, 4);
-      cd.writeUInt16LE(0, 6);
+      cd.writeUInt16LE(20, 4);  // version made by: 2.0 (deflate)
+      cd.writeUInt16LE(20, 6);  // version needed: 2.0 (deflate)
       cd.writeUInt16LE(8, 10); // method: deflate
       cd.writeUInt32LE(crc, 16);
       cd.writeUInt32LE(data.length, 20);
@@ -268,8 +298,7 @@ async function prepareFixture() {
     return Buffer.concat([...chunks, centralBuf, eocd]);
   };
 
-  // Deterministic state: wipe leftovers from previous smoke runs
-  await fs.rm(REPORT_DIR, { recursive: true, force: true });
+  // Isolated state: the mkdtemp dir is fresh, no wipe needed
   await fs.mkdir(path.join(REPORT_DIR, "history"), { recursive: true });
   await fs.mkdir(path.join(REPORT_DIR, "attachments", "t3"), { recursive: true });
   await fs.mkdir(path.join(REPORT_DIR, "attachments", "t3-plain"), { recursive: true });
@@ -289,7 +318,7 @@ async function prepareFixture() {
     { type: "before", callId: "pw:api@42", stepId: "pw:api@42", startTime: 500, class: "Test", method: "pw:api", title: "Click locator('#pay')", params: { selector: "#pay" }, stack: [{ file: "tests/payment.spec.ts", line: 42, column: 14 }] },
     { type: "after", callId: "pw:api@42", endTime: 30500, annotations: [], error: { name: "TimeoutError", message: "Error: page.click: Test timeout of 30000ms exceeded.\nCall log:\n  - waiting for locator('#pay')\n", stack: "Error: page.click: Test timeout..." } },
     { type: "error", message: "\u001b[31mTest timeout of 30000ms exceeded.\u001b[39m", stack: [{ file: "tests/payment.spec.ts", line: 42, column: 14 }] },
-    { type: "console", type: "error", text: "404 GET /api/payment-methods" },
+    { type: "console", messageType: "error", text: "404 GET /api/payment-methods" },
   ];
   const traceContent = traceEvents.map((e) => JSON.stringify(e)).join("\n") + "\n";
   await fs.writeFile(path.join(REPORT_DIR, "attachments", "t3", "trace.zip"), buildZip({ "0- trace.trace": traceContent }));
@@ -355,6 +384,7 @@ async function prepareFixture() {
     metadata: { generatedAt: new Date(now - 172800000).toISOString() },
   };
   await fs.writeFile(path.join(REPORT_DIR, "history", `trend-${now - 172800000}.json`), JSON.stringify(prev2));
+  return { REPORT_DIR, cleanup };
 }
 
 main().catch((e) => {

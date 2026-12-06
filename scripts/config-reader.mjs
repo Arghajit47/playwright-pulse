@@ -91,6 +91,18 @@ async function extractReporterOptionsFromConfig(configPath) {
         const originalDirname = global.__dirname;
         const originalFilename = global.__filename;
 
+        // stdout must stay reserved for MCP JSON-RPC frames: while the user's
+        // playwright.config executes inside the server process, any console.log
+        // or process.stdout.write it performs is redirected to stderr.
+        const realStdoutWrite = process.stdout.write.bind(process.stdout);
+        const stdoutIsolation = (chunk, encoding, cb) => {
+          process.stderr.write(
+            `[pulse-mcp] config wrote to stdout during load: ${String(chunk).slice(0, 200)}\n`
+          );
+          if (typeof cb === "function") cb();
+        };
+        process.stdout.write = stdoutIsolation;
+
         try {
           global.__dirname = configDir;
           global.__filename = configPath;
@@ -135,6 +147,7 @@ async function extractReporterOptionsFromConfig(configPath) {
             if (config.outputDir && !options.outputDir) options.outputDir = config.outputDir;
           }
         } finally {
+          process.stdout.write = realStdoutWrite; // restore protocol stream
           global.__dirname = originalDirname;
           global.__filename = originalFilename;
         }

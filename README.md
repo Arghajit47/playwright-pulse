@@ -170,7 +170,7 @@ Playwright Pulse ships a built-in **Model Context Protocol** server so AI agents
   "mcpServers": {
     "playwright-pulse": {
       "command": "npx",
-      "args": ["-y", "@arghajit/playwright-pulse-report", "pulse-mcp", "--outputDir", "./pulse-report"]
+      "args": ["--yes", "--package", "@arghajit/playwright-pulse-report", "pulse-mcp", "--outputDir", "/absolute/path/to/pulse-report"]
     }
   }
 }

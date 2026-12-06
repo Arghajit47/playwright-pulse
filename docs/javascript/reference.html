@@ -125,18 +125,18 @@
           </li>
           <li>
             <strong>Security:</strong>
-            <b>Report HTML is now XSS-hardened</b>: all dynamic content in the
-            generated reports is rendered via safe DOM construction instead of
-            raw HTML string concatenation — malicious test names / error strings
-            / stack traces can no longer inject script into your report.
+            In this release, errors surfaced by the <b>AI Fix request flow</b> are
+            inserted into the report as <b>text nodes</b> rather than interpreted
+            as HTML, so AI Fix error strings cannot inject markup into the report.
           </li>
           <li>
             <strong>Dependencies:</strong>
             <b>Dependency prune + engines >= 20</b>: removed 7 unused dependencies
             (archiver, class-variance-authority, clsx, d3, date-fns, readable-stream,
             zod); chalk added directly. <code>engines.node</code> now requires
-            Node.js >= 20 to match the patched security floor of remaining
-            dependencies (nodemailer, sharp).
+            Node.js >= 20.9.0 — <code>sharp</code> sets that floor
+            (sharp 0.35.6 requires >= 20.9.0) and <code>nodemailer</code>
+            requires >= 20.0.0.
           </li>
         </ul>
         <h2>Version 0.3.5</h2>

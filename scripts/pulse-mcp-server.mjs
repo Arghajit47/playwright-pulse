@@ -63,14 +63,41 @@ function parseOutputDirArg() {
   return null;
 }
 
+/** Printed MCP config: pass BOTH dir and report filename so a client
+ *  launched outside the project still finds the report. */
+function printedMcpConfig(dir) {
+  return {
+    mcpServers: {
+      "playwright-pulse": {
+        command: "npx",
+        args: [
+          "--yes",
+          "--package",
+          "@arghajit/playwright-pulse-report",
+          "pulse-mcp",
+          "--outputDir",
+          dir,
+        ],
+      },
+    },
+  };
+}
+
 async function resolveReportDir() {
   if (reportDir) return reportDir;
   const fromArg = parseOutputDirArg();
   const fromEnv = process.env.PULSE_REPORT_DIR;
-  if (fromArg) {
-    reportDir = path.resolve(fromArg);
-  } else if (fromEnv) {
-    reportDir = path.resolve(fromEnv);
+  if (fromArg || fromEnv) {
+    // Explicit dir from CLI flag or env: keep the configured report filename
+    // (when the config reader knows it) so an explicit --outputDir does not
+    // lose a custom outputFile from playwright.config.* .
+    reportDir = path.resolve(fromArg || fromEnv);
+    try {
+      const config = await getReporterConfig(null);
+      if (config?.outputFile) reportFile = config.outputFile;
+    } catch (e) {
+      debug(`config read for outputFile deferred: ${e.message}`);
+    }
   } else {
     const config = await getReporterConfig(null);
     reportDir = config.outputDir;
@@ -127,12 +154,29 @@ const trunc = (s, n) => {
   return str.length > n ? `${str.slice(0, n)}…[truncated]` : str;
 };
 
-/** Resolve a report-relative path, refusing anything that escapes the report dir. */
+/** Resolve a report-relative path, refusing anything that escapes the report dir.
+ *  Also re-checks containment against the REAL paths so a symlink inside the
+ *  report dir cannot point outside it (or swap to such a target mid-read). */
 async function safeResolve(dir, relativePath) {
-  const resolved = path.resolve(dir, relativePath);
   const base = path.resolve(dir);
+  const resolved = path.resolve(base, relativePath);
   if (resolved !== base && !resolved.startsWith(base + path.sep)) {
     throw new Error(`Refusing to read outside the report directory: ${relativePath}`);
+  }
+  // Follow symlinks: the real path of the target must stay inside the real
+  // base directory, otherwise the containment check above was bypassed.
+  let resolvedReal = resolved;
+  let baseReal = base;
+  try {
+    resolvedReal = await fs.realpath(resolved);
+    baseReal = await fs.realpath(base);
+  } catch {
+    return resolved; // target does not exist yet — the lexical check above stands
+  }
+  if (resolvedReal !== baseReal && !resolvedReal.startsWith(baseReal + path.sep)) {
+    throw new Error(
+      `Refusing to read outside the report directory (symlink target escapes): ${relativePath}`
+    );
   }
   return resolved;
 }
@@ -147,6 +191,11 @@ async function fileIfExists(p) {
 }
 
 const effectiveStatus = (t) => t.final_status || t.status;
+
+/** Stable identity for a test across runs: name + browser (when present).
+ *  Two projects/browsers running the same test name stay separate entries;
+ *  the human-readable name remains just a display label. */
+const testKey = (t) => (t.browser ? `${t.name} [${t.browser}]` : t.name);
 
 const flattenEnv = (env) => {
   if (!env) return [];
@@ -236,7 +285,7 @@ async function loadHistoryRuns(dir, maxRuns = 15) {
         failed: run.failed,
         skipped: run.skipped,
         flaky: run.flaky ?? 0,
-        statusByName: new Map((data.results || []).map((t) => [t.name, t])),
+        statusByName: new Map((data.results || []).map((t) => [testKey(t), t])),
       });
     } catch (e) {
       debug(`skipping history file ${ts}: ${e.message}`);
@@ -252,7 +301,14 @@ async function loadHistoryRuns(dir, maxRuns = 15) {
 const ANSI_RE = /\u001b\[[0-9;]*m/g;
 const stripAnsi = (s) => String(s).replace(ANSI_RE, "");
 
-/** Parse a zip buffer into Map<entryName, Buffer>. Supports stored + deflate. */
+// Bound on total DECOMPRESSED trace event bytes per trace.zip (a malicious or
+// corrupt trace must not be able to balloon memory). 256MB is far above any
+// real Playwright trace while still capping abuse.
+const MAX_DECOMPRESSED_TRACE_BYTES = 256 * 1024 * 1024;
+
+/** Parse a zip buffer into Map<entryName, entryMeta>. Supports stored + deflate.
+ *  Decompression is LAZY: use getEntry() per entry so oversized/unwanted shards
+ *  (network/*.json, resources/…) are never inflated. */
 function readZip(buf) {
   let eocd = -1;
   for (let i = buf.length - 22; i >= 0; i--) {
@@ -264,7 +320,7 @@ function readZip(buf) {
   if (eocd < 0) throw new Error("not a valid zip archive (missing end-of-central-directory)");
   const entryCount = buf.readUInt16LE(eocd + 10);
   let off = buf.readUInt32LE(eocd + 16);
-  const files = new Map();
+  const entries = new Map(); // name -> { method, compSize, dataStart }
   for (let n = 0; n < entryCount && off + 46 <= buf.length; n++) {
     if (buf.readUInt32LE(off) !== 0x02014b50) break;
     const method = buf.readUInt16LE(off + 10);
@@ -277,30 +333,51 @@ function readZip(buf) {
     const lNameLen = buf.readUInt16LE(localOff + 26);
     const lExtraLen = buf.readUInt16LE(localOff + 28);
     const dataStart = localOff + 30 + lNameLen + lExtraLen;
-    const data = buf.subarray(dataStart, dataStart + compSize);
-    files.set(name, method === 8 ? zlib.inflateRawSync(data) : Buffer.from(data));
+    entries.set(name, { method, compSize, dataStart });
     off += 46 + nameLen + extraLen + commentLen;
   }
-  if (files.size === 0) throw new Error("zip archive contains no entries");
-  return files;
+  if (entries.size === 0) throw new Error("zip archive contains no entries");
+  let decompressedBytes = 0; // cumulative budget enforced across lazy inflates
+  return {
+    names: [...entries.keys()],
+    getEntry(name) {
+      const e = entries.get(name);
+      if (!e) return null;
+      const data = buf.subarray(e.dataStart, e.dataStart + e.compSize);
+      const out = e.method === 8 ? zlib.inflateRawSync(data) : Buffer.from(data);
+      decompressedBytes += out.length;
+      if (decompressedBytes > MAX_DECOMPRESSED_TRACE_BYTES) {
+        throw new Error(`trace decompression exceeded the ${MAX_DECOMPRESSED_TRACE_BYTES >> 20}MB safety budget`);
+      }
+      return out;
+    },
+  };
 }
 
-/** Read all *.trace shards from a Playwright trace.zip, merged as one event list. */
+/** Read all *.trace shards from a Playwright trace.zip, merged as one event list.
+ *  Only .trace entries are decompressed (network/ and resources/ are skipped
+ *  untouched) and total event text is bounded. */
 async function loadTraceEvents(dir, tracePath) {
   const abs = await safeResolve(dir, tracePath);
   if (!(await fileIfExists(abs))) return null;
   const buf = await fs.readFile(abs);
-  let files;
+  let zip;
   try {
-    files = readZip(buf);
+    zip = readZip(buf);
   } catch (e) {
     throw new Error(`trace at ${tracePath} could not be parsed: ${e.message}`);
   }
-  const traceNames = [...files.keys()].filter((n) => n.endsWith(".trace")).sort();
+  const traceNames = zip.names.filter((n) => n.endsWith(".trace")).sort();
   if (traceNames.length === 0) throw new Error("trace.zip contains no .trace event files");
+  let totalEventBytes = 0;
   const events = [];
   for (const n of traceNames) {
-    for (const line of files.get(n).toString("utf8").split("\n")) {
+    const entry = zip.getEntry(n); // lazy: only .trace shards hit inflate
+    if (totalEventBytes > MAX_DECOMPRESSED_TRACE_BYTES) {
+      throw new Error(`trace events exceeded the ${MAX_DECOMPRESSED_TRACE_BYTES >> 20}MB safety budget`);
+    }
+    totalEventBytes += entry.length;
+    for (const line of entry.toString("utf8").split("\n")) {
       const t = line.trim();
       if (!t) continue;
       try {
@@ -313,7 +390,14 @@ async function loadTraceEvents(dir, tracePath) {
   return events;
 }
 
-/** Turn raw trace events into an agent-friendly action timeline. */
+/** Turn raw trace events into an agent-friendly action timeline.
+ *  Paired before/after events are retained when:
+ *  - it is a Playwright API call (pw:api method), or
+ *  - it carries a selector/url (a real action), or
+ *  - it is a Test-step event (`class: "Test"`) with a title AND it errored —
+ *    a title-only failing step must still surface in the failure list even
+ *    when Playwright separately emits an `error` event.
+ *  Merged shard order is chronological by startTime before any cap. */
 function summarizeTrace(events, maxActions = 30) {
   const before = new Map();
   const actions = [];
@@ -325,13 +409,17 @@ function summarizeTrace(events, maxActions = 30) {
       before.set(e.callId, e);
     } else if (e.type === "after" && before.has(e.callId)) {
       const b = before.get(e.callId);
+      const errored = !!e.error;
+      const isStep = b.class === "Test";
+      const hasPayload = !!(b.params && (b.params.selector || b.params.url));
       const isAction =
-        b.method === "pw:api" || !!(b.params && (b.params.selector || b.params.url));
+        b.method === "pw:api" || hasPayload || (isStep && errored);
       if (isAction) {
         actions.push({
           action: b.title || (b.params?.url ? `Goto ${b.params.url}` : b.method),
           selector: b.params?.selector,
           url: b.params?.url,
+          ...(b.startTime != null ? { startTime: b.startTime } : {}),
           durationMs:
             e.endTime != null && b.startTime != null ? Math.round(e.endTime - b.startTime) : undefined,
           source: b.stack?.[0] ? `${b.stack[0].file}:${b.stack[0].line}` : undefined,
@@ -351,6 +439,10 @@ function summarizeTrace(events, maxActions = 30) {
       };
     }
   }
+  // Chronological output regardless of shard load order, then apply the cap so
+  // the FIRST actions (which a failing run most often needs) are the ones kept.
+  actions.sort((a, b) => (a.startTime ?? 0) - (b.startTime ?? 0));
+  for (const a of actions) delete a.startTime; // internal ordering field only
   return {
     context,
     actionCount: actions.length,
@@ -427,9 +519,10 @@ async function toolListTests(args) {
 
   let filtered = report.results;
   if (status) {
-    filtered = filtered.filter(
-      (t) => t.status === status || t.final_status === status || effectiveStatus(t) === status
-    );
+    // Filter on the SAME effective status the row reports, so a test whose
+    // final_status is failed still matches a failed query even if its raw
+    // status says otherwise.
+    filtered = filtered.filter((t) => effectiveStatus(t) === status);
   }
   if (file) {
     const f = String(file).toLowerCase();
@@ -524,8 +617,10 @@ async function toolGetTest(args) {
   };
 }
 
-async function toolGetFailureGroups() {
-  const { report } = await readReport();
+async function toolGetFailureGroups(args = {}) {
+  // Accept an injected report snapshot (used by toolGetBrief so the brief's
+  // headline and failure section describe the same run); standalone calls load.
+  const { report } = args.report ? { report: args.report } : await readReport();
   const failures = report.results.filter((t) => effectiveStatus(t) === "failed");
   if (failures.length === 0) {
     return { totalFailures: 0, groups: [], hint: "No failures in this run." };
@@ -672,7 +767,8 @@ async function buildImageBlock(dir, shot) {
 
 async function toolGetTrace(args) {
   const { dir, report } = await readReport();
-  const withTraces = report.results.filter((t) => t.tracePath);
+  const hasAnyTrace = (t) => t.tracePath || (t.retryHistory || []).some((r) => r.tracePath);
+  const withTraces = report.results.filter(hasAnyTrace);
   if (withTraces.length === 0) {
     return { traces: [], hint: "No traces in this report. Enable Playwright tracing (use: trace: 'on-first-retry') to get them." };
   }
@@ -680,22 +776,33 @@ async function toolGetTrace(args) {
   let selected = withTraces;
   if (args?.testId || args?.testName) {
     const t = findTest(report, args);
-    selected = t && t.tracePath ? [t] : [];
+    selected = t && hasAnyTrace(t) ? [t] : [];
   }
 
   const traces = [];
   for (const t of selected) {
+    // A test's traces = its top-level trace + any trace recorded per retry attempt.
+    const candidates = [{ path: t.tracePath, attempt: "final" }]
+      .filter((c) => c.path)
+      .concat(
+        (t.retryHistory || [])
+          .map((r, i) => ({ path: r.tracePath, attempt: `retry-${i + 1}` }))
+          .filter((r) => r.path)
+      );
+    for (const cand of candidates) {
     try {
-      const abs = await safeResolve(dir, t.tracePath);
+      const abs = await safeResolve(dir, cand.path);
       const info = await fileIfExists(abs);
       traces.push({
         test: { id: t.id, name: t.name },
-        path: info ? info.path : t.tracePath,
+        path: info ? info.path : cand.path,
+        attempt: cand.attempt,
         size: info ? info.size : undefined,
         ...(info ? {} : { missing: true }),
       });
     } catch (e) {
-      traces.push({ test: { id: t.id, name: t.name }, error: e.message });
+      traces.push({ test: { id: t.id, name: t.name }, attempt: cand.attempt, error: e.message });
+    }
     }
   }
 
@@ -735,21 +842,22 @@ async function toolGetTrends(args) {
       r.totalTests ? Math.round(((r.passed + r.flaky) / r.totalTests) * 1000) / 10 : null,
   }));
 
-  // Flaky: names present in >=2 runs with mixed outcomes
-  const appearance = new Map(); // name -> { failed: n, ok: n, total: n }
+  // Flaky: tests present in >=2 runs with mixed outcomes (keyed by stable
+  // identity = name + browser, so "login [chromium]" never mixes with firefox)
+  const appearance = new Map(); // testKey -> { failed: n, ok: n, total: n, sampleName: str }
   for (const r of perRun) {
-    for (const [name, status] of r.statusByName) {
-      if (!appearance.has(name)) appearance.set(name, { failed: 0, ok: 0, total: 0 });
-      const a = appearance.get(name);
+    for (const [key, status] of r.statusByName) {
+      if (!appearance.has(key)) appearance.set(key, { failed: 0, ok: 0, total: 0, sampleName: key.split(/\s+\[/)[0] });
+      const a = appearance.get(key);
       a.total++;
       if (status === "failed") a.failed++;
       else a.ok++;
     }
   }
   const flakyTests = [];
-  for (const [name, a] of appearance) {
+  for (const [key, a] of appearance) {
     if (a.total >= 2 && a.failed > 0 && a.ok > 0) {
-      flakyTests.push({ name, failedIn: a.failed, ofLastRuns: a.total });
+      flakyTests.push({ name: a.sampleName, identity: key, failedIn: a.failed, ofLastRuns: a.total });
     }
   }
   flakyTests.sort((x, y) => y.failedIn - x.failedIn);
@@ -759,9 +867,9 @@ async function toolGetTrends(args) {
   if (perRun.length >= 2) {
     const newest = perRun[perRun.length - 1];
     const prev = perRun[perRun.length - 2];
-    for (const [name, status] of newest.statusByName) {
-      if (status === "failed" && prev.statusByName.get(name) && prev.statusByName.get(name) !== "failed") {
-        newlyBroken.push(name);
+    for (const [key, status] of newest.statusByName) {
+      if (status === "failed" && prev.statusByName.has(key) && effectiveStatus(prev.statusByName.get(key)) !== "failed") {
+        newlyBroken.push(key);
       }
     }
   }
@@ -786,25 +894,36 @@ async function toolInspectTrace(args) {
   const test = findTest(report, args || {});
   if (!test) {
     return {
-      error: `No test matched id=${args?.testId ?? "?"} name=${args?.testName ?? "?"}. Use pulse_list_tests to find IDs.`,
+      error: `No test matched id=${args?.testId ?? "??"} name=${args?.testName ?? "?"}. Use pulse_list_tests to find IDs.`,
     };
   }
-  if (!test.tracePath) {
+  // The initial attempt's trace plus any retryHistory traces are all usable;
+  // the client picks which attempt to inspect instead of being told none exists.
+  const attempts = [
+    { path: test.tracePath, attempt: "final" },
+    ...(test.retryHistory || [])
+      .map((r, i) => ({ path: r.tracePath, attempt: `retry-${i + 1}` }))
+      .filter((r) => r.path),
+  ].filter((a) => a.path);
+  if (attempts.length === 0) {
     return { error: `Test "${test.name}" has no trace. Enable Playwright tracing (use: { trace: 'on-first-retry' }) to record one.` };
   }
+  const request = (args?.attempt && attempts.find((a) => a.attempt === args.attempt)) || attempts[0];
   let events;
   try {
-    events = await loadTraceEvents(dir, test.tracePath);
+    events = await loadTraceEvents(dir, request.path);
   } catch (e) {
     return { error: e.message };
   }
   if (!events) {
-    return { error: `Trace file not found on disk at ${test.tracePath}.` };
+    return { error: `Trace file not found on disk at ${request.path}.` };
   }
   const summary = summarizeTrace(events);
   return {
     test: { id: test.id, name: test.name, status: effectiveStatus(test) },
-    tracePath: test.tracePath,
+    tracePath: request.path,
+    attempt: request.attempt,
+    attemptsAvailable: attempts.map((a) => a.attempt),
     howToOpen: "npx playwright show-trace <path>",
     ...summary,
     hint: summary.failingActions.length
@@ -862,7 +981,7 @@ async function toolDiagnose(args) {
   const history = await loadHistoryRuns(dir);
   const recurrence = [];
   for (const h of history) {
-    const t = h.statusByName.get(test.name);
+    const t = h.statusByName.get(testKey(test));
     if (t && effectiveStatus(t) === "failed" && normalizeSignature(t.errorMessage) === sig) {
       recurrence.push(h.timestamp);
     }
@@ -906,15 +1025,29 @@ async function toolDiagnose(args) {
 }
 
 async function toolCompareRuns(args) {
-  const { dir, report } = await readReport();
+  // Snapshot injection (from toolGetBrief) or a fresh read; both paths share
+  // one code path. args.args carries the caller's real arguments.
+  const injected = args?._report ? { dir: args._dir, report: args._report } : null;
+  const callArgs = args?.args || args || {};
+  const { dir, report } = injected || (await readReport());
+  const currentTs = report.run?.timestamp || null;
 
-  // Baseline: specified history timestamp, else the most recent history run
+  // Baseline: explicit history timestamp, else the newest archive that is NOT
+  // a copy of the current run itself (generate-trend archives the current run
+  // BEFORE the report updates — that self-archive must never be the baseline).
   let baseline = null;
   const history = await loadHistoryRuns(dir);
-  if (args?.baselineTimestamp) {
-    baseline = history.find((h) => h.timestamp === args.baselineTimestamp) ?? null;
+  if (callArgs?.baselineTimestamp) {
+    baseline = history.find((h) => h.timestamp === callArgs.baselineTimestamp) ?? null;
   } else {
-    baseline = history[history.length - 1] ?? null;
+    for (let i = history.length - 1; i >= 0; i--) {
+      if (currentTs && history[i].timestamp === currentTs) continue;
+      baseline = history[i];
+      break;
+    }
+    // Fall back to the newest archive when the current run has not been
+    // archived yet (or timestamps don't match) — original behavior.
+    if (!baseline) baseline = history[history.length - 1] ?? null;
   }
   if (!baseline) {
     return {
@@ -922,21 +1055,28 @@ async function toolCompareRuns(args) {
     };
   }
 
-  const currentNames = new Map(report.results.map((t) => [t.name, effectiveStatus(t)]));
+  const currentNames = new Map(report.results.map((t) => [testKey(t), effectiveStatus(t)]));
   const newlyBroken = [];
   const fixed = [];
   const stillBroken = [];
   const statusChanged = [];
 
-  for (const [name, cur] of currentNames) {
-    const prev = baseline.statusByName.get(name)
-      ? effectiveStatus(baseline.statusByName.get(name))
-      : null;
+  for (const [key, cur] of currentNames) {
+    const prevEntry = baseline.statusByName.get(key);
+    const prev = prevEntry ? effectiveStatus(prevEntry) : null;
     if (!prev) continue;
-    if (cur === "failed" && prev !== "failed") newlyBroken.push(name);
-    else if (cur !== "failed" && prev === "failed") fixed.push(name);
-    else if (cur === "failed" && prev === "failed") stillBroken.push(name);
-    else if (cur !== prev) statusChanged.push({ name, from: prev, to: cur });
+    // "successful execution" = passed or flaky only; skipped is neither
+    // broken nor fixed (a skipped test tells you nothing about breakage).
+    const curBroken = cur === "failed";
+    const prevBroken = prev === "failed";
+    if (curBroken && !prevBroken) {
+      if (prev === "skipped") statusChanged.push({ name: key, from: prev, to: cur });
+      else newlyBroken.push(key);
+    } else if (!curBroken && prevBroken) {
+      if (cur === "skipped") statusChanged.push({ name: key, from: prev, to: cur });
+      else fixed.push(key);
+    } else if (curBroken && prevBroken) stillBroken.push(key);
+    else if (cur !== prev) statusChanged.push({ name: key, from: prev, to: cur });
   }
 
   return {
@@ -968,9 +1108,13 @@ async function toolGetPerformance(args) {
     }));
 
   const totalRunMs = results.reduce((s, t) => s + (t.duration ?? 0), 0);
+  // Wasted retry time: every attempt that did NOT produce the final result.
+  // retryHistory holds initial + intermediate attempts (the final successful
+  // attempt is the report-side test row), so with no retries the sum stays 0
+  // and a test that failed-then-failed-then-passed counts attempts 1 and 2.
   const retryWasteMs = results.reduce((s, t) => {
-    const wasted = (t.retryHistory || []).reduce((r, rh) => r + (rh.duration ?? 0), 0);
-    return s + wasted;
+    const attempts = (t.retryHistory || []).map((rh) => rh.duration ?? 0);
+    return s + attempts.reduce((r, d) => r + d, 0);
   }, 0);
 
   // Step-level slow spots across the run
@@ -992,13 +1136,16 @@ async function toolGetPerformance(args) {
     .sort((x, y) => y.totalMs - x.totalMs)
     .slice(0, top);
 
-  // Per-test duration trend vs history
+  // Per-test duration trend vs history — works with a SINGLE eligible prior
+  // run; archives of the current run itself are excluded from the candidates.
   const history = await loadHistoryRuns(dir, 10);
+  const currentTs = report.run?.timestamp || null;
+  const eligible = currentTs ? history.filter((h) => h.timestamp !== currentTs) : history;
   const trendWatch = [];
-  if (history.length >= 2) {
-    const prev = history[history.length - 1];
+  if (eligible.length >= 1) {
+    const prev = eligible[eligible.length - 1];
     for (const t of results) {
-      const before = prev.statusByName.get(t.name);
+      const before = prev.statusByName.get(testKey(t));
       const beforeMs = before?.duration ?? null;
       if (beforeMs && t.duration && beforeMs > 0) {
         const changePct = Math.round(((t.duration - beforeMs) / beforeMs) * 100);
@@ -1025,6 +1172,9 @@ async function toolGetPerformance(args) {
 }
 
 async function toolGetBrief(args) {
+  // One snapshot for the whole brief: pass the report loaded here into the
+  // group/comparison helpers so the headline and the sections always describe
+  // the same generation of the report file (standalone tool calls still reload).
   const { dir, report } = await readReport();
   const results = report.results;
   const counts = { passed: 0, failed: 0, skipped: 0, flaky: 0 };
@@ -1041,7 +1191,7 @@ async function toolGetBrief(args) {
   lines.push(`Duration: ${fmtDuration(report.run?.duration)}`);
   lines.push("");
   if (counts.failed > 0) {
-    const groups = await toolGetFailureGroups({});
+    const groups = await toolGetFailureGroups({ report });
     lines.push(`## Failure summary`);
     lines.push(`${groups.totalFailures} failure(s) across ${groups.uniqueCauses} unique root cause(s):`);
     for (const g of groups.groups.slice(0, 5)) {
@@ -1049,7 +1199,7 @@ async function toolGetBrief(args) {
     }
     lines.push("");
     // Newly broken for the "what changed" section
-    const cmp = await toolCompareRuns({});
+    const cmp = await toolCompareRuns({ _report: report, _dir: dir, args: {} });
     if (cmp && !cmp.error) {
       lines.push(`## What changed vs last run`);
       if (cmp.newlyBroken.length) {
@@ -1174,12 +1324,13 @@ const TOOLS = [
   {
     name: "pulse_inspect_trace",
     description:
-      "Open the Playwright trace.zip for a test and extract the action timeline from INSIDE the trace — every action (goto, click, fill…) with selector, duration, source line, and the failing action's full error. No other reporter reads inside traces for agents.",
+      "Open the Playwright trace.zip for a test and extract the action timeline from INSIDE the trace — every action (goto, click, fill…) with selector, duration, source line, and the failing action's full error. Accepts attempt='final' (default) or 'retry-N' to inspect a recorded retry attempt. No other reporter reads inside traces for agents.",
     inputSchema: {
       type: "object",
       properties: {
         testId: { type: "string", description: "Test id from pulse_list_tests" },
         testName: { type: "string", description: "Exact or unique-substring test name" },
+        attempt: { type: "string", description: "Which recorded attempt to inspect: 'final' (default) or 'retry-1', 'retry-2', … as listed in attemptsAvailable" },
       },
       additionalProperties: false,
     },
@@ -1350,9 +1501,18 @@ const PROMPTS = [
 
 const METHOD_TABLE = {
   async initialize(id, params) {
+    // Negotiate: match the client's requested version against what we support;
+    // an unsupported request gets the default rather than being echoed.
+    const requested = params?.protocolVersion;
+    const supported = new Set([DEFAULT_PROTOCOL_VERSION, "2025-03-26", "2024-11-05"]);
+    const negotiated =
+      requested && supported.has(requested) ? requested : DEFAULT_PROTOCOL_VERSION;
     jsonResponse(id, {
-      protocolVersion: params?.protocolVersion || DEFAULT_PROTOCOL_VERSION,
-      capabilities: { tools: { listChanged: false } },
+      protocolVersion: negotiated,
+      capabilities: {
+        tools: { listChanged: false },
+        prompts: { listChanged: false },
+      },
       serverInfo: { name: SERVER_NAME, version: SERVER_VERSION },
       instructions:
         "Read-only analysis of Playwright Pulse test reports. Typical flow: pulse_get_summary → pulse_get_failure_groups → pulse_get_test → pulse_get_attachment (includeImage) / pulse_get_trace → pulse_get_trends.",
@@ -1484,7 +1644,9 @@ async function main() {
   rl.on("close", () => {
     debug(`stdin closed (inFlight=${inFlight}); exiting when drained`);
     const poll = setInterval(() => {
-      if (inFlight === 0) {
+      if (inFlight === 0 && process.stdout.writableLength === 0) {
+        // All requests finished AND the stdout write queue is fully flushed —
+        // the last JSON-RPC frame will not be truncated by process.exit().
         clearInterval(poll);
         process.exit(0);
       }

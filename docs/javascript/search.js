@@ -16,6 +16,7 @@ class GlobalSearchManager {
       ["reporters-scripts.html", "reporters-scripts.html"],
       ["report-features.html", "report-features.html"],
       ["advanced-usage.html", "advanced-usage.html"],
+      ["mcp.html", "mcp.html"],
       ["comparison.html", "comparison.html"],
       ["reference.html", "reference.html"]
     ]);

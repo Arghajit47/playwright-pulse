@@ -100,19 +100,20 @@
           digging through the report folder like a needle in a haystack.</p>
 
         <h2>Add to your MCP client config</h2>
-        <p>After <code>pip install pytest-pulse-report</code>, the <code>pulse-mcp</code> console command is on
-          your PATH — wire an agent to your report with a copy-paste:</p>
+        <p>Launch the server from your project (requires a
+          <code>pytest-pulse-report</code> checkout that includes
+          <code>src/pytest_pulse/mcp_server.py</code> — the console launcher ships in
+          newer builds; current <code>pip</code> releases run it via the module):</p>
         <pre><code>{
   "mcpServers": {
     "pytest-pulse": {
-      "command": "pulse-mcp",
-      "args": ["--outputDir", "./pulse-report"]
+      "command": "python",
+      "args": ["-m", "pytest_pulse.mcp_server", "--outputDir", "/absolute/path/to/pulse-report"]
     }
   }
 }</code></pre>
         <p>Omit <code>--outputDir</code> to auto-detect from your <code>pytest.ini</code> / <code>pyproject.toml</code>
-          (or set the <code>PULSE_REPORT_DIR</code> env var). <code>python -m pytest_pulse.mcp_server</code> works
-          too.</p>
+          (or set the <code>PULSE_REPORT_DIR</code> env var).</p>
 
         <h2>Available tools</h2>
         <table>

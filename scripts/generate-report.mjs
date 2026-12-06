@@ -5515,9 +5515,24 @@ async function main() {
       ),
     );
     console.log(chalk.gray(`(You can open this file in your browser)`));
+    const mcpConfig = {
+      mcpServers: {
+        "playwright-pulse": {
+          command: "npx",
+          args: [
+            "--yes",
+            "--package",
+            "@arghajit/playwright-pulse-report",
+            "pulse-mcp",
+            "--outputDir",
+            outputDir,
+          ],
+        },
+      },
+    };
     console.log(
       chalk.blue(`\n🔌 Analyze this report with AI agents (MCP) — add to your client config:`) +
-      chalk.blue(`\n{\n  "mcpServers": {\n    "playwright-pulse": {\n      "command": "npx",\n      "args": ["-y", "@arghajit/playwright-pulse-report", "pulse-mcp", "--outputDir", "${outputDir}"]\n    }\n  }\n}\n`)
+      chalk.blue(`\n${JSON.stringify(mcpConfig, null, 2)}\n`)
     );
   } catch (error) {
     console.error(chalk.red(`Error generating HTML report: ${error.message}`));

@@ -112,7 +112,7 @@
   "mcpServers": {
     "playwright-pulse": {
       "command": "npx",
-      "args": ["-y", "@arghajit/playwright-pulse-report", "pulse-mcp", "--outputDir", "./pulse-report"]
+      "args": ["--yes", "--package", "@arghajit/playwright-pulse-report", "pulse-mcp", "--outputDir", "/absolute/path/to/pulse-report"]
     }
   }
 }</code></pre>
@@ -158,8 +158,10 @@
             </tr>
             <tr>
               <td><code>pulse_inspect_trace</code></td>
-              <td><strong>Reads inside the trace.zip</strong>: full action timeline with selectors, durations, source
-                lines, and the failing action's error — no other reporter does this for agents</td>
+              <td><strong>Reads inside the trace.zip</strong> — a bounded summary
+                of the first 30 accepted actions with selectors, durations, source
+                lines, and the failing action's error (no pagination parameter;
+                later actions are not returned)</td>
             </tr>
             <tr>
               <td><code>pulse_diagnose</code></td>
