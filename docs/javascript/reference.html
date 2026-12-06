@@ -78,6 +78,11 @@
         <li>
           <a href="sharding.html">Sharding</a>
         </li>
+        <li>
+          <a href="mcp.html">MCP Server (AI Agents)
+            <img class="new" src="../asset/new.png" alt="new_icon" />
+          </a>
+        </li>
         <li><a href="comparison.html">Comparison</a></li>
         <li><a href="reference.html" class="active">Changelog</a></li>
         <li><a href="view.html">View Reporter Images</a></li>
@@ -97,6 +102,43 @@
     <main class="main-content">
       <h1>Changelog</h1>
       <section id="changelog">
+        <h2>Version 0.3.6</h2>
+        <ul>
+          <li>
+            <strong>New Feature:</strong>
+            <b>MCP Server (AI Agents)</b>: Playwright Pulse now ships a built-in
+            <b>Model Context Protocol</b> server (<code>pulse-mcp</code>) so AI agents
+            (Cursor, Claude, VS Code, Hermes, or any MCP client) can analyze your test
+            reports conversationally. 12 read-only tools: summaries, test browsing,
+            failure clustering, attachment/screenshot access, trends, trace
+            inspection <em>inside</em> the trace.zip, one-call diagnosis, run comparison,
+            performance analysis, and ready-to-paste standup briefs. Plus 3 one-click
+            prompts (pulse-analyze-failures, pulse-standup-brief, pulse-fix-plan).
+            See the new <a href="mcp.html">MCP Server (AI Agents)</a> page.
+          </li>
+          <li>
+            <strong>New Feature:</strong>
+            <b>Ready-to-paste MCP config snippet</b>: The generate commands now print
+            a ready-to-paste <code>mcpServers</code> JSON snippet (with your resolved
+            output directory) after every report generation, so wiring an agent to
+            your report is a copy-paste.
+          </li>
+          <li>
+            <strong>Security:</strong>
+            In this release, errors surfaced by the <b>AI Fix request flow</b> are
+            inserted into the report as <b>text nodes</b> rather than interpreted
+            as HTML, so AI Fix error strings cannot inject markup into the report.
+          </li>
+          <li>
+            <strong>Dependencies:</strong>
+            <b>Dependency prune + engines >= 20</b>: removed 7 unused dependencies
+            (archiver, class-variance-authority, clsx, d3, date-fns, readable-stream,
+            zod); chalk added directly. <code>engines.node</code> now requires
+            Node.js >= 20.9.0 — <code>sharp</code> sets that floor
+            (sharp 0.35.6 requires >= 20.9.0) and <code>nodemailer</code>
+            requires >= 20.0.0.
+          </li>
+        </ul>
         <h2>Version 0.3.5</h2>
         <ul>
           <li>

@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="en">
+
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="title" content="MCP Server (AI Agents) | Pytest-Pulse (Python)">
+  <meta name="description"
+    content="Wire AI agents (Cursor, Claude, VS Code, Hermes) into your pytest-pulse-report reports with the built-in MCP server — 12 read-only tools covering summaries, failure triage, trace inspection, trends and performance.">
+  <meta name="keywords"
+    content="Pytest, Playwright, MCP, Model Context Protocol, AI Agents, Cursor, Claude, VS Code, Test Reporting, Python, pytest-pulse-report">
+  <meta name="author" content="Arghajit Singha">
+  <link rel="canonical" href="https://arghajit47.github.io/playwright-pulse/python/mcp.html" />
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://arghajit47.github.io/playwright-pulse/python/mcp.html">
+  <meta property="og:title" content="MCP Server (AI Agents) | Pytest-Pulse (Python)">
+  <meta property="og:description"
+    content="Wire AI agents into your pytest-pulse-report reports with the built-in MCP server — 12 read-only tools covering summaries, failure triage, trace inspection, trends and performance.">
+  <meta property="og:image" content="https://arghajit47.github.io/playwright-pulse/asset/FullLogo.png">
+  <meta name="twitter:card" content="website">
+  <meta name="twitter:url" content="https://arghajit47.github.io/playwright-pulse/python/mcp.html">
+  <meta name="twitter:title" content="MCP Server (AI Agents) | Pytest-Pulse (Python)">
+  <meta name="twitter:description"
+    content="Wire AI agents into your pytest-pulse-report reports with the built-in MCP server — 12 read-only tools covering summaries, failure triage, trace inspection, trends and performance.">
+  <meta name="twitter:image" content="https://arghajit47.github.io/playwright-pulse/asset/FullLogo.png">
+  <title>MCP Server (AI Agents) | Pytest-Pulse (Python)</title>
+  <link rel="icon" href="../asset/logo.png" type="image/png" sizes="32x32" />
+  <link rel="apple-touch-icon" href="../asset/logo.png" />
+  <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="search.css" />
+</head>
+
+<body>
+  <!-- Enhanced Header with Search and Theme Toggle -->
+  <header class="enhanced-header">
+    <div class="header-left">
+      <a href="../index.html">
+        <img src="../asset/FullLogo.png" alt="Playwright Pulse Report Banner" class="header-logo" />
+      </a>
+    </div>
+
+    <div class="header-controls">
+      <div class="search-container">
+        <div class="search-wrapper">
+          <input type="text" class="search-input" id="searchInput" placeholder="Search documentation..."
+            autocomplete="off" />
+          <button class="clear-search" id="clearSearch">×</button>
+          <svg class="search-icon" viewBox="0 0 24 24" fill="currentColor">
+            <path
+              d="M15.5 14h-.79l-.28-.27A6.471 6.471 0 0 0 16 9.5 6.5 6.5 0 1 0 9.5 16c1.61 0 3.09-.59 4.23-1.57l.27.28v.79l5 4.99L20.49 19l-4.99-5zm-6 0C7.01 14 5 11.99 5 9.5S7.01 5 9.5 5 14 7.01 14 9.5 11.99 14 9.5 14z" />
+          </svg>
+        </div>
+        <div class="search-dropdown" id="searchDropdown"></div>
+      </div>
+
+      <button class="theme-toggle" id="themeToggle" aria-label="Toggle theme">
+        <svg class="theme-icon" viewBox="0 0 24 24" fill="currentColor">
+          <path
+            d="M12 18c-3.3 0-6-2.7-6-6s2.7-6 6-6 6 2.7 6 6-2.7 6-6 6zm0-10c-2.2 0-4 1.8-4 4s1.8 4 4 4 4-1.8 4-4-1.8-4-4-4z" />
+          <path d="M12 1l3 3-3 3-3-3 3-3zm0 18l3 3-3 3-3-3 3-3zM6 12l-3-3-3 3 3 3 3-3zm12 0l3-3 3 3-3 3-3-3z" />
+        </svg>
+      </button>
+    </div>
+  </header>
+  <button class="menu-toggle" id="menu-toggle" aria-label="Open navigation menu">
+    ☰
+  </button>
+  <div class="page-wrapper">
+    <nav class="sidebar" id="sidebar">
+      <ul class="sidebar-nav">
+        <li><a href="index.html">Getting Started</a></li>
+        <li><a href="reporters-scripts.html">Reporters & Scripts</a></li>
+        <li><a href="report-features.html">Report Features</a></li>
+        <li>
+          <a href="advanced-usage.html">Advanced Usage</a>
+        </li>
+        <li>
+          <a href="sharding.html">Sharding</a>
+        </li>
+        <li>
+          <a href="mcp.html" class="active">MCP Server (AI Agents)
+            <img class="new" src="../asset/new.png" alt="new_icon" />
+          </a>
+        </li>
+        <li><a href="comparison.html">Comparison</a></li>
+        <li><a href="reference.html">Changelog</a></li>
+        <li><a href="view.html">View Reporter Images</a></li>
+        <li>
+          <a href="demo.html" target="_blank">Live Report Demonstration</a>
+        </li>
+      </ul>
+    </nav>
+    <div class="overlay" id="overlay"></div>
+    <main class="main-content">
+      <h1>MCP Server (AI Agents)</h1>
+      <section id="mcp">
+        <p>pytest-pulse-report ships a built-in <strong>Model Context Protocol</strong> server so AI agents
+          (Cursor,
+          Claude, VS Code, Hermes, or any MCP client) can analyze your test reports conversationally — no more
+          digging through the report folder like a needle in a haystack.</p>
+
+        <h2>Add to your MCP client config</h2>
+        <p>Launch the server from your project (requires a
+          <code>pytest-pulse-report</code> checkout that includes
+          <code>src/pytest_pulse/mcp_server.py</code> — the console launcher ships in
+          newer builds; current <code>pip</code> releases run it via the module):</p>
+        <pre><code>{
+  "mcpServers": {
+    "pytest-pulse": {
+      "command": "python",
+      "args": ["-m", "pytest_pulse.mcp_server", "--outputDir", "/absolute/path/to/pulse-report"]
+    }
+  }
+}</code></pre>
+        <p>Omit <code>--outputDir</code> to auto-detect from your <code>pytest.ini</code> / <code>pyproject.toml</code>
+          (or set the <code>PULSE_REPORT_DIR</code> env var).</p>
+
+        <h2>Available tools</h2>
+        <table>
+          <thead>
+            <tr>
+              <th>Tool</th>
+              <th>What it does</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>pulse_get_summary</code></td>
+              <td>Run totals, pass rate, duration, browsers, environment — start here</td>
+            </tr>
+            <tr>
+              <td><code>pulse_list_tests</code></td>
+              <td>Compact test list; filter by status / file / name / browser, paginated</td>
+            </tr>
+            <tr>
+              <td><code>pulse_get_test</code></td>
+              <td>Full detail for one test: error, stack, steps, stdout, retry history, attachments</td>
+            </tr>
+            <tr>
+              <td><code>pulse_get_failure_groups</code></td>
+              <td>Clusters failures by normalized error signature — "12 failures = 3 unique root causes"</td>
+            </tr>
+            <tr>
+              <td><code>pulse_get_attachment</code></td>
+              <td>Lists a test's screenshots / videos / traces; optionally returns the screenshot image itself</td>
+            </tr>
+            <tr>
+              <td><code>pulse_get_trace</code></td>
+              <td>Locates the test's trace.zip and the command to open it</td>
+            </tr>
+            <tr>
+              <td><code>pulse_get_trends</code></td>
+              <td>Pass-rate history, consistently flaky tests, tests newly broken in the latest run</td>
+            </tr>
+            <tr>
+              <td><code>pulse_inspect_trace</code></td>
+              <td><strong>Reads inside the trace.zip</strong>: action timeline with selectors, durations, source
+                lines, and the failing action's error</td>
+            </tr>
+            <tr>
+              <td><code>pulse_diagnose</code></td>
+              <td>One-call triage: error evidence + retry drift (flake indicator) + cross-run recurrence + trace
+                evidence</td>
+            </tr>
+            <tr>
+              <td><code>pulse_compare_runs</code></td>
+              <td>What changed vs the last run: newly broken / fixed / still broken</td>
+            </tr>
+            <tr>
+              <td><code>pulse_get_performance</code></td>
+              <td>Slowest tests & steps, total test time, retry-wasted time</td>
+            </tr>
+            <tr>
+              <td><code>pulse_get_brief</code></td>
+              <td>Ready-to-paste markdown standup brief of the run, for Slack/email</td>
+            </tr>
+          </tbody>
+        </table>
+
+        <h2>One-click prompts</h2>
+        <p>MCP clients (Claude Desktop, Cursor) can invoke curated workflows directly:</p>
+        <ul>
+          <li><strong>pulse-analyze-failures</strong> — summary → failure groups → diagnose the biggest group →
+            recommended fixes</li>
+          <li><strong>pulse-standup-brief</strong> — one call, a standup-ready brief of the latest run</li>
+          <li><strong>pulse-fix-plan</strong> — prioritized fix plan ordered by impact (count × recurrence)</li>
+        </ul>
+
+        <h2>Typical agent flow</h2>
+        <pre><code>pulse_get_summary
+  → pulse_get_failure_groups
+  → pulse_get_test
+  → pulse_diagnose
+  → pulse_get_trends</code></pre>
+        <p>The server is <strong>read-only</strong>, mtime-cached (re-reads the report the moment it changes on
+          disk — picks up CI re-runs), and sandboxes all file access to the report directory. Zero dependencies —
+          pure-stdlib JSON-RPC 2.0 over stdio, same tool set as the JS reporter's server.</p>
+      </section>
+    </main>
+    <script src="script.js"></script>
+    <script src="search.js"></script>
+  </div>
+</body>
+
+</html>
