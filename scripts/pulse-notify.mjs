@@ -91,7 +91,7 @@ async function doPrComment(dir) {
   if (!pr) {
     console.error(chalk.red("pulse-notify: --pr <number> required outside Actions."));
     process.exit(2);
-  }
+  } 
   const api = `https://api.github.com/repos/${slug}`;
   const headers = { Authorization: `Bearer ${token}`, "X-GitHub-Api-Version": "2022-11-28" };
   const marker = argValue("--marker") || MARKER_DEFAULT;
