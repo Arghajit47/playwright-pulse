@@ -36,6 +36,20 @@ A typical CI tail step — enforce, then explain, inline:
 npx pulse-gate && npx pulse-notify --step-summary
 ```
 
+### ⚙️ Opt-in by design — nothing runs automatically
+
+These features **never run on their own**. Your existing flow behaves exactly as before:
+
+1. Tests run → Pulse reporter writes the report (unchanged)
+2. `generate-report` builds the HTML + archives history (unchanged — it fails only if *it* errors, never because a test failed, flaked, or got slow)
+3. Done. No gate, no notifications, no new behavior anywhere — not in the report, the HTML, the email, or CI.
+
+The gate and notify tools only execute when someone explicitly runs their commands (`npx pulse-gate`, `npx pulse-notify …`). Locally, `pulse-gate` just prints *why* it blocked and returns an error code — it changes nothing else. In CI, it affects the pipeline **only if you add it as a workflow step yourself**.
+
+Ordering matters and is safe: **the report is always generated first; the gate never blocks generation** — it runs as a final quality decision *after* the report exists, and fails the pipeline (marks the workflow red), not the report.
+
+Why opt-in rather than default? A gate with default budgets would suddenly fail CI for teams who never asked for enforcement. Every threshold is configurable (`--max-flaky`, `--drift-pct`, `--drift-runs`, `--skip-drift`), and misconfiguration exits 2 — so the only way the gate "becomes an issue" is if the user chooses to run it, then tunes it to taste.
+
 ## Available Scripts
 
 The project provides these utility commands:

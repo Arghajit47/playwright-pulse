@@ -201,6 +201,48 @@
           <a href="mcp.html">MCP Server</a> for the new trends and failure-group
           fields.
         </p>
+        <h3 id="opt-in-by-design">⚙️ Opt-in by design — nothing runs automatically</h3>
+        <p>
+          These features <strong>never run on their own</strong>. Your existing
+          flow behaves exactly as before:
+        </p>
+        <ol>
+          <li>
+            Tests run → the Pulse reporter writes the report (unchanged)
+          </li>
+          <li>
+            <code>generate-report</code> builds the HTML and archives history
+            (unchanged — it fails only if <em>it</em> errors, never because a
+            test failed, flaked, or got slow)
+          </li>
+          <li>
+            Done. No gate, no notifications, no new behavior anywhere — not in
+            the report, the HTML, the email, or CI.
+          </li>
+        </ol>
+        <p>
+          The gate and notify tools execute only when someone explicitly runs
+          their commands (<code>npx pulse-gate</code>,
+          <code>npx pulse-notify …</code>). Locally, <code>pulse-gate</code>
+          just prints <em>why</em> it blocked and returns an error code — it
+          changes nothing else. In CI, it affects the pipeline <strong>only if
+          you add it as a workflow step yourself</strong>.
+        </p>
+        <p>
+          <strong>Ordering matters and is safe:</strong> the report is always
+          generated first — the gate never blocks generation. It runs as a
+          final quality decision <em>after</em> the report exists and fails the
+          pipeline (marks the workflow red), not the report.
+        </p>
+        <p>
+          <strong>Why opt-in rather than default?</strong> A gate with default
+          budgets would suddenly fail CI for teams who never asked for
+          enforcement. Every threshold is configurable
+          (<code>--max-flaky</code>, <code>--drift-pct</code>,
+          <code>--drift-runs</code>, <code>--skip-drift</code>), and
+          misconfiguration exits 2 — so the only way the gate becomes an issue
+          is if the user chooses to run it, then tunes it to taste.
+        </p>
       </section>
 
       <section id="installation">
