@@ -77,6 +77,8 @@ def main(argv: list[str] | None = None) -> None:
     global OUTPUT_DIR_ARG
     p = argparse.ArgumentParser(prog="pulse-gate", allow_abbrev=False)
     p.add_argument("--outputDir", "-o", dest="outputdir")
+    p.add_argument("--history-dir", dest="history_dir", default=None,
+                   help="archive lookups read <dir>/trend-*.json directly (S3 mount, artifact dir, shared volume). Default: <outputDir>/history")
     p.add_argument("--max-flaky", dest="max_flaky", type=int, default=0)
     p.add_argument("--drift-pct", dest="drift_pct", type=float, default=50.0)
     p.add_argument("--drift-runs", dest="drift_runs", type=int, default=5)
@@ -105,7 +107,10 @@ def main(argv: list[str] | None = None) -> None:
         console.print("[bold red]pulse-gate: report contains no test results.[/bold red]")
         sys.exit(2)
 
-    history_dir = dir_ / "history"
+    # History location: --history-dir / PULSE_HISTORY_DIR lets CI point the gate
+    # at archives fetched from S3/an artifact/shared volume — they need not live
+    # inside the report dir. Files are read directly (no copy), named trend-*.json.
+    history_dir = Path(os.environ.get("PULSE_HISTORY_DIR") or args.history_dir or dir_ / "history")
     archive_ts = load_archives(history_dir)
 
     # Stale-report guard: the gate must judge THIS run, not a leftover report

@@ -264,12 +264,16 @@ def _summarize_trace(actions):
 # ---------------------------------------------------------------- history / trends
 
 def _load_history_runs():
-    hist_dir = (OUTPUT_DIR / "history").resolve()
+    # CI escape hatch: archives fetched from S3/artifact/volume can sit anywhere;
+    # PULSE_HISTORY_DIR points trends data at them instead of <outputDir>/history.
+    override = os.environ.get("PULSE_HISTORY_DIR")
+    hist_dir = Path(override).expanduser().resolve() if override else (OUTPUT_DIR / "history").resolve()
     runs = []
-    try:
-        hist_dir.relative_to(OUTPUT_DIR)
-    except ValueError:
-        return runs
+    if not override:
+        try:
+            hist_dir.relative_to(OUTPUT_DIR)
+        except ValueError:
+            return runs
     if not hist_dir.exists():
         return runs
     files = sorted(hist_dir.glob("trend-*.json"), key=lambda p: p.name)

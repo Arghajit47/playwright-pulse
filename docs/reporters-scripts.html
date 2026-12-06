@@ -228,7 +228,7 @@
             <strong>Basic Command:</strong> <code>pulse-gate</code>
           </li>
           <li>
-            <strong>Options:</strong> <code>--max-flaky 2</code>, <code>--drift-pct 40</code>, <code>--drift-runs 10</code>, <code>--baseline-ts</code>, <code>--skip-drift</code>, <code>--require-baseline</code> (hard-stop when no baseline archive exists), <code>--outputDir</code>.
+            <strong>Options:</strong> <code>--max-flaky 2</code>, <code>--drift-pct 40</code>, <code>--drift-runs 10</code>, <code>--history-dir</code> (read archives from any directory — S3 mount, downloaded CI artifact, shared volume; files named <code>trend-*.json</code> directly inside; env <code>PULSE_HISTORY_DIR</code> works too), <code>--baseline-ts</code>, <code>--skip-drift</code>, <code>--require-baseline</code> (hard-stop when no baseline archive exists), <code>--outputDir</code>.
           </li>
           <li>
             <strong>Guards:</strong> refuses a report older than the newest archive (STALE REPORT, exit 2) — regenerate before gating; drift needs ≥3 archived samples per test (median of less is noise, noted and skipped).
