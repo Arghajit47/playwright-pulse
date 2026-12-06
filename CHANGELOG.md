@@ -1,15 +1,12 @@
 # 📜 Changelog
 
-## **Version 0.3.7 (unreleased)**
-
-- **`pulse-gate --history-dir` + `PULSE_HISTORY_DIR` — CI history no longer needs to live inside the report dir**: runner disks are ephemeral; fetch your baseline archives (`actions/download-artifact`, object-store copy, mounted shared volume) and point the gate at them directly (`npx pulse-gate --history-dir ./ci-history`). Files stay `trend-<ms>.json`, read from that directory without copying. With no archives: exit 2 under `--require-baseline`, else pass without newly-broken/drift checks. The MCP `pulse_get_trends` honors the same `PULSE_HISTORY_DIR` env (trends across the fetched archives). The archive *writer* (`generate-trend`) is unchanged and still writes inside the report dir — only the reader moved.
-
 ## **Version 0.3.6**
 
 **🚀 Update Highlights**
 
 - **✨ New: CI enforcement + agent-grade analytics (all opt-in)**:
   - **`pulse-gate` — CI quality gate**: fails the workflow (exit 1) when a test is **newly broken** vs the baseline archive, flaky tests exceed `--max-flaky` (default 0), or a test is slower than its recent median by more than `--drift-pct` (default 50%, over `--drift-runs` 5). Guards: `--require-baseline` (exit 2 when no history exists instead of silently passing), **stale-report protection** (exit 2 if `playwright-pulse-report.json` predates the newest archive — the gate refuses to judge the wrong run). Misconfiguration exits 2 so CI can distinguish "policy failed" from "setup broken". Fully opt-in — nothing runs automatically; the report is always generated first.
+  - **`pulse-gate --history-dir` + `PULSE_HISTORY_DIR` — CI history no longer needs to live inside the report dir**: runner disks are ephemeral; fetch your baseline archives (`actions/download-artifact`, object-store copy, mounted shared volume) and point the gate at them directly (`npx pulse-gate --history-dir ./ci-history`). Files stay `trend-<ms>.json`, read from that directory without copying. With no archives: exit 2 under `--require-baseline`, else pass without newly-broken/drift checks. The MCP `pulse_get_trends` honors the same `PULSE_HISTORY_DIR` env (trends across the fetched archives). The archive *writer* (`generate-trend`) is unchanged and still writes inside the report dir — only the reader moved.
   - **`pulse-notify` — GitHub emitters**: `--step-summary` appends the run brief to `$GITHUB_STEP_SUMMARY` (renders natively on the Actions run page, zero credentials); `--pr-comment` posts — and UPDATES, never spams — the marker-tagged brief comment on a PR (dedup matches by Pulse marker prefix; works with both `github-actions[bot]` CI tokens and user-credential comments). Auth: `GITHUB_TOKEN` in Actions, stored git credential locally.
   - **Trends analytics in `pulse_get_trends` (MCP)**: `stabilityScore` (0–100 per window, outcome-weighted), per-test `flakeRatePercent` (Pareto-sorted list of the least trustworthy tests; counts retries `failedIn` vs flaky `flakyIn`), cumulative `failureLedger` (windowRuns, avgFailuresPerRun, net status change).
   - **`playbookHint` on failure groups**: each failure signature is classified (timeout, locator, network, assertion, overlay/intercept, navigation, detached) and mapped to a remediation strategy, rendered in failure groups and the run brief (`↳` lines). Unknown signatures honestly yield `null` rather than invented advice.
