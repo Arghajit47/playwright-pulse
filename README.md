@@ -23,6 +23,10 @@
 | **AI Failure Analyzer** | Client-side Claude / OpenAI analysis in the report |
 | **MCP server** | Built-in Model Context Protocol server — AI agents analyze your report via 12 tools, zero dependencies |
 | **Trend history** | Archive runs for historical charts |
+| **CI quality gate** | `pulse-gate` — newly-broken / flaky-budget / duration-drift policy, exit 1 blocks the pipeline |
+| **GitHub emitters** | `pulse-notify` — run brief to `$GITHUB_STEP_SUMMARY` or a persistent PR comment |
+| **Stability analytics** | `stabilityScore`, per-test `flakeRatePercent`, `failureLedger` via `pulse_get_trends` (MCP) |
+| **Playbook hints** | Failure groups carry concrete remediation strategies (timeout/locator/network/assertion/…) |
 
 ---
 
@@ -165,6 +169,8 @@ def test_checkout(page, pulse_step):
 | `generate-email-report` | Lightweight email summary HTML |
 | `generate-trend` | Archive current run for trend history |
 | `pulse-mcp` | MCP server for AI agents (12 tools + 3 prompts) |
+| `pulse-gate` | CI quality gate — exits 1 on newly-broken vs baseline, flake budget (`--max-flaky`), or duration drift (`--drift-pct`); flags: `--skip-drift`, `--require-baseline`, `--baseline-ts`, and it refuses stale reports (exit 2) |
+| `pulse-notify` | GitHub emitters — `--step-summary` appends the brief to `$GITHUB_STEP_SUMMARY`; `--pr-comment [--pr N]` posts/updates one persistent PR comment (marker-keyed, never duplicated) |
 
 All commands accept `--outputDir / -o` flag.
 
@@ -198,15 +204,15 @@ Omit `--outputDir` to auto-detect from your `pytest.ini` / `pyproject.toml` (or 
 | `pulse_get_summary`        | Run totals, pass rate, duration, browsers, environment — start here |
 | `pulse_list_tests`         | Compact test list; filter by status / file / name / browser, paginated |
 | `pulse_get_test`           | Full detail for one test: error, stack, steps, stdout, retry history, attachments |
-| `pulse_get_failure_groups` | Clusters failures by normalized error signature — "12 failures = 3 unique root causes" |
+| `pulse_get_failure_groups` | Clusters failures by normalized error signature — "12 failures = 3 unique root causes"; each group carries a `playbookHint` remediation strategy |
 | `pulse_get_attachment`     | Lists attachments for a test; can return the screenshot image itself |
 | `pulse_get_trace`          | Locates the trace.zip for a test and the command to open it |
-| `pulse_get_trends`         | Pass-rate history, consistently flaky tests, tests newly broken in the latest run |
+| `pulse_get_trends`         | Windows pass-rate history (`runs:` 1–15); `stabilityScore` 0–100, per-test `flakeRatePercent`, cumulative `failureLedger`, newly-broken in the latest run |
 | `pulse_inspect_trace`      | **Reads inside the trace.zip**: action timeline with selectors, durations, source lines, and the failing action's error |
 | `pulse_diagnose`           | One-call triage: error evidence + retry drift (flake indicator) + cross-run recurrence + trace evidence |
 | `pulse_compare_runs`       | What changed vs the last run: newly broken / fixed / still broken |
 | `pulse_get_performance`    | Slowest tests & steps, total test time, retry-wasted time |
-| `pulse_get_brief`          | Ready-to-paste markdown standup brief of the run, for Slack/email |
+| `pulse_get_brief`          | Ready-to-paste markdown standup brief — headline, Stability & Flakiest lines, failure summary with playbook hints, what-changed vs last run |
 
 ### 3. One-click prompts
 

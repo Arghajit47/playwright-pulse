@@ -219,6 +219,36 @@
             <strong>Basic Command:</strong> <code>generate-email-report</code>
           </li>
         </ul>
+        <h4>pulse-gate</h4>
+        <ul>
+          <li>
+            <strong>Purpose:</strong> CI quality gate — exits 1 when the run breaches quality policy; exit 2 on environment errors. Checks: (1) newly-broken vs baseline archive, (2) flaky count vs <code>--max-flaky</code> (default 0), (3) duration drift vs the median of the last N archives (<code>--drift-pct 50</code>, <code>--drift-runs 5</code>, clamp 2–15).
+          </li>
+          <li>
+            <strong>Basic Command:</strong> <code>pulse-gate</code>
+          </li>
+          <li>
+            <strong>Options:</strong> <code>--max-flaky 2</code>, <code>--drift-pct 40</code>, <code>--drift-runs 10</code>, <code>--baseline-ts</code>, <code>--skip-drift</code>, <code>--require-baseline</code> (hard-stop when no baseline archive exists), <code>--outputDir</code>.
+          </li>
+          <li>
+            <strong>Guards:</strong> refuses a report older than the newest archive (STALE REPORT, exit 2) — regenerate before gating; drift needs ≥3 archived samples per test (median of less is noise, noted and skipped).
+          </li>
+          <li>
+            <strong>Verdicts:</strong> <code>pulse-gate: PASS — N tests, M flaky, gate policy satisfied</code> or <code>pulse-gate: BLOCKED — K policy breach(es)</code>; wire it as a CI step <em>after</em> report generation. Opt-in by design — nothing runs automatically.
+          </li>
+        </ul>
+        <h4>pulse-notify</h4>
+        <ul>
+          <li>
+            <strong>Purpose:</strong> GitHub emitters for the run brief. <code>pulse-notify --step-summary</code> appends the brief to <code>$GITHUB_STEP_SUMMARY</code> (prints it locally with a notice). <code>pulse-notify --pr-comment [--pr N]</code> posts/updates a PR comment keyed by the Pulse marker — one persistent comment, never duplicated (marker-only match handles both bot and user credentials).
+          </li>
+          <li>
+            <strong>Basic Command:</strong> <code>pulse-notify --step-summary</code> · <code>pulse-notify --pr-comment --pr 1</code>
+          </li>
+          <li>
+            <strong>Auth:</strong> <code>GH_TOKEN</code>/<code>GITHUB_TOKEN</code> env, or the host's git credential helper. Repo from <code>GITHUB_REPOSITORY</code> or the origin remote.
+          </li>
+        </ul>
       </section>
     </main>
   </div>

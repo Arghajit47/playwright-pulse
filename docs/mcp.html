@@ -134,7 +134,7 @@
             </tr>
             <tr>
               <td><code>pulse_get_failure_groups</code></td>
-              <td>Clusters failures by normalized error signature — "12 failures = 3 unique root causes"</td>
+              <td>Clusters failures by normalized error signature — "12 failures = 3 unique root causes"; each group carries a <code>playbookHint</code> (timeout / locator / network / assertion / interaction / navigation / detached) with concrete remediation steps; unclassifiable signatures get <code>null</code>, never invented advice</td>
             </tr>
             <tr>
               <td><code>pulse_get_attachment</code></td>
@@ -146,7 +146,7 @@
             </tr>
             <tr>
               <td><code>pulse_get_trends</code></td>
-              <td>Pass-rate history, consistently flaky tests, tests newly broken in the latest run</td>
+              <td>Pass-rate history across a window (<code>runs:</code> 1–15), <code>stabilityScore</code> 0–100, per-test <code>flakeRatePercent</code>, cumulative <code>failureLedger</code> (avg failures/run, net status change), tests newly broken in the latest run</td>
             </tr>
             <tr>
               <td><code>pulse_inspect_trace</code></td>
@@ -168,7 +168,7 @@
             </tr>
             <tr>
               <td><code>pulse_get_brief</code></td>
-              <td>Ready-to-paste markdown standup brief of the run, for Slack/email</td>
+              <td>Ready-to-paste markdown standup brief — headline, Stability &amp; Flakiest lines, failure summary with playbook hints, what-changed vs last run</td>
             </tr>
           </tbody>
         </table>

@@ -144,6 +144,19 @@
             <strong>AI-Powered Analysis:</strong> Provides insights on test flakiness,
             performance bottlenecks, and failure patterns directly in the dashboard.
           </li>
+          <li>
+            <strong>CI Quality Gate (<code>pulse-gate</code>):</strong> Fails the pipeline
+            (exit&nbsp;1) when the run has tests <em>newly broken</em> vs the baseline archive,
+            more flaky tests than the budget (<code>--max-flaky</code>), or durations drifted
+            far above the historical median. Refuses stale reports; strictly opt-in — runs
+            only where you add the step.
+          </li>
+          <li>
+            <strong>GitHub Emitters (<code>pulse-notify</code>):</strong> Posts the run brief
+            to <code>$GITHUB_STEP_SUMMARY</code> or as one persistent PR comment (marker-keyed
+            update, never duplicated). The brief carries Stability &amp; Flakiest highlights
+            and playbook remediation hints for each failure group.
+          </li>
         </ul>
       </section>
 

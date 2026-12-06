@@ -289,10 +289,10 @@ TOOLS = [
     {"name": "pulse_get_summary", "description": "Run totals, pass rate, duration, browsers, environment for the latest pulse report. Start here."},
     {"name": "pulse_list_tests", "description": "Compact test list with filters (status, file, name, browser) and pagination (limit/offset)."},
     {"name": "pulse_get_test", "description": "Full detail for one test by id or name: error, stack, steps, stdout, retry history, attachments."},
-    {"name": "pulse_get_failure_groups", "description": "Cluster failures by normalized error signature: N failures = M unique root causes."},
+    {"name": "pulse_get_failure_groups", "description": "Cluster failures by normalized error signature: N failures = M unique root causes, each with a playbookHint remediation strategy."},
     {"name": "pulse_get_attachment", "description": "List attachments for a test; optionally return a screenshot image (base64) via includeImage."},
     {"name": "pulse_get_trace", "description": "Locate the Playwright trace.zip for a test and the command to open it."},
-    {"name": "pulse_get_trends", "description": "Pass-rate history across runs, consistently flaky tests, tests newly broken in the latest run."},
+    {"name": "pulse_get_trends", "description": "Pass-rate history across a window (runs: 1-15), stabilityScore 0-100, per-test flakeRatePercent, cumulative failureLedger, tests newly broken in the latest run."},
     {"name": "pulse_inspect_trace", "description": "Read inside a test's trace.zip: action timeline with selectors, durations, source lines, failing action error."},
     {"name": "pulse_diagnose", "description": "One-call triage for a failed test: error evidence, retry drift, cross-run recurrence, trace evidence."},
     {"name": "pulse_compare_runs", "description": "Diff latest run vs previous history run: newly broken, fixed, still-broken tests."},
@@ -431,6 +431,9 @@ def t_failure_groups(report, args):
         g["count"] += 1
         g["testIds"].append(n["id"])
     gs = sorted(groups.values(), key=lambda g: -g["count"])
+    from .playbook import playbook_hint
+    for g in gs:
+        g["playbookHint"] = playbook_hint(g["signature"])
     return {"totalFailures": sum(g["count"] for g in gs), "uniqueCauses": len(gs), "groups": gs,
             "hint": f"All failures share {len(gs)} root cause(s). Fixing the top one likely fixes most of the run." if gs else "No failures."}
 
@@ -462,7 +465,13 @@ def t_trace(report, args):
     return {"tracePath": rel, "howToOpen": f"playwright show-trace {rel}", "exists": True, "sizeBytes": p.stat().st_size}
 
 def t_trends(report, args):
-    runs = _load_history_runs()
+    runs_arg = (args or {}).get("runs")
+    try:
+        window = min(max(int(runs_arg), 1), 15) if runs_arg else 10
+    except (TypeError, ValueError):
+        window = 10
+    all_runs = _load_history_runs()
+    runs = all_runs[-window:]
     out_runs = []
     for h in runs:
         r = h.get("run", h)
@@ -475,15 +484,98 @@ def t_trends(report, args):
     cur = t_summary(report)
     out_runs.append({k: cur[k] for k in ("timestamp", "totalTests", "passed", "failed", "skipped", "flaky", "passRatePercent")})
     # rename totalTests → total for uniformity
-    out_runs = [{**r, "total": r.get("totalTests", r.get("total")), "passRatePercent": r.get("passRatePercent")} for r in out_runs]
-    flaky_counts = {}
+    out_runs = [{**r, "total": r.get("totalTests", r.get("total")),
+                 "passRatePercent": round((r.get("passed", 0) + r.get("flaky", 0)) / r.get("total", 1) * 1000) / 10}
+                for r in out_runs]
+
+    # Outcome-weighted window analysis (keyed by stable identity name [browser]):
+    # instability = failed AND flaky outcomes; flake rate = both misbehaviors' share.
+    appearance = {}  # key -> {"failed": n, "ok": n, "flaky": n, "total": n, "sample": name}
     for h in runs:
         for t in h.get("results", []):
-            if (t.get("final_status") or t.get("status")) == "flaky":
-                flaky_counts[t.get("name")] = flaky_counts.get(t.get("name"), 0) + 1
-    return {"historyRuns": len(runs), "runs": out_runs,
-            "flakyTests": [n for n, c in flaky_counts.items() if c >= 2],
-            "newlyBrokenInLatestRun": _newly_broken(report, runs)}
+            key = t.get("name")
+            if t.get("browser"):
+                key = f"{key} [{t.get('browser')}]"
+            a = appearance.setdefault(key, {"failed": 0, "ok": 0, "flaky": 0, "total": 0,
+                                            "sample": t.get("name")})
+            a["total"] += 1
+            st = t.get("final_status") or t.get("status")
+            if st == "failed":
+                a["failed"] += 1
+            elif st == "flaky":
+                a["flaky"] += 1
+            else:
+                a["ok"] += 1
+    # Note: the history entries hold per-archived-run results; the newest
+    # (current) run is compared separately below.
+    for t in report.get("results", []):
+        key = t.get("name")
+        if t.get("browser"):
+            key = f"{key} [{t.get('browser')}]"
+        a = appearance.setdefault(key, {"failed": 0, "ok": 0, "flaky": 0, "total": 0,
+                                        "sample": t.get("name")})
+        a["total"] += 1
+        st = t.get("final_status") or t.get("status")
+        if st == "failed":
+            a["failed"] += 1
+        elif st == "flaky":
+            a["flaky"] += 1
+        else:
+            a["ok"] += 1
+
+    flaky_tests = []
+    total_outcome_obs = 0
+    total_failed_obs = 0
+    for key, a in appearance.items():
+        total_outcome_obs += a["total"]
+        total_failed_obs += a["failed"] + a["flaky"]
+        if a["total"] >= 2 and (a["failed"] > 0 or a["flaky"] > 0) and a["ok"] > 0:
+            flaky_tests.append({
+                "name": a["sample"],
+                "identity": key,
+                "failedIn": a["failed"],
+                "flakyIn": a["flaky"],
+                "ofLastRuns": a["total"],
+                "flakeRatePercent": round((a["failed"] + a["flaky"]) / a["total"] * 1000) / 10,
+            })
+    flaky_tests.sort(key=lambda x: -x["flakeRatePercent"])
+
+    # Run-level stability score (0–100): instability = 1 per failed + 1 per flaky
+    # observation share; window-observable (matches the JS implementation).
+    stability_score = (
+        max(0, round((1 - min(1, total_failed_obs / total_outcome_obs)) * 100))
+        if total_outcome_obs else None
+    )
+
+    if runs:
+        prev = {(t.get("final_status") or t.get("status")): set() for t in runs[-1].get("results", [])}
+        prev_ok = {t.get("name") for t in runs[-1].get("results", [])
+                   if (t.get("final_status") or t.get("status")) in ("passed", "flaky")}
+    else:
+        prev_ok = set()
+    newly_broken = [t.get("name") for t in report.get("results", [])
+                    if (t.get("final_status") or t.get("status")) in ("failed", "timedout")
+                    and t.get("name") in prev_ok]
+
+    ledger = None
+    if out_runs:
+        first, last = out_runs[0], out_runs[-1]
+        ledger = {
+            "windowRuns": len(out_runs),
+            "firstRun": first.get("timestamp"),
+            "lastRun": last.get("timestamp"),
+            "cumulativeFailedObservations": total_failed_obs,
+            "uniqueFlakyIdentities": len(flaky_tests),
+            "avgFailuresPerRun": round(total_failed_obs / max(len(out_runs), 1) * 100) / 100,
+            "netStatusChange": (last.get("failed") or 0) - (first.get("failed") or 0),
+        }
+
+    return {"historyRuns": len(all_runs), "windowRuns": len(out_runs), "runs": out_runs,
+            "stabilityScore": stability_score,
+            "flakyTests": flaky_tests[:20],
+            "failureLedger": ledger,
+            "newlyBrokenInLatestRun": newly_broken,
+            "hint": "Some tests newly broke in the latest run — prime candidates for triage." if newly_broken else None}
 
 def _newly_broken(report, runs):
     if not runs:
@@ -588,6 +680,10 @@ def t_performance(report, args):
 
 def t_brief(report, args):
     s = t_summary(report)
+    # One-snapshot window data for the headline (stability) + comparison below.
+    window = t_trends(report, None)
+    stability = window.get("stabilityScore")
+    window_runs = window.get("windowRuns") or window.get("historyRuns") or 0
     lines = [
         "# Pytest Pulse — Run Brief",
         f"**{s['timestamp']}**" if s.get("timestamp") else "# Pytest Pulse — Run Brief",
@@ -595,22 +691,62 @@ def t_brief(report, args):
         f"**Result:** {s['passed']}/{s['totalTests']} passing ({s['passRatePercent']}%)",
         f"{s['passed']} passed · {s['failed']} failed · {s['skipped']} skipped · {s['flaky']} flaky",
         f"Duration: {s['duration']}",
-        "",
     ]
+    if stability is not None and window_runs:
+        lines.append(f"Stability: {stability}/100 over the last {window_runs} runs")
+    flaky_tests = window.get("flakyTests") or []
+    if flaky_tests:
+        worst = flaky_tests[0]
+        lines.append(f"Flakiest: {worst['name']} — {worst['flakeRatePercent']}% flake rate ({worst['failedIn']} failed, {worst['flakyIn']} flaky of {worst['ofLastRuns']})")
+    lines.append("")
+
     if s.get("failed"):
-        lines += ["## Failures", ""]
-        for t in report.get("results", []):
-            n = _norm_result(t)
-            if n["status"] in ("failed", "timedout"):
-                lines.append(f"- **{n['name']}** — {_err_signature(t)}")
+        groups = t_failure_groups(report, None)
+        lines += ["## Failure summary", ""]
+        lines.append(f"{groups['totalFailures']} failure(s) across {groups['uniqueCauses']} unique root cause(s):")
+        for g in groups["groups"][:5]:
+            lines.append(f"- `{g['signature']}` — {g['count']} test(s): {', '.join(g['testIds'][:4])}{' …' if g['count'] > 4 else ''}")
+            hint = g.get("playbookHint")
+            if hint:
+                lines.append(f"  ↳ {hint}")
         lines.append("")
+        if window.get("newlyBrokenInLatestRun"):
+            lines.append("## What changed vs last run")
+            nb = window["newlyBrokenInLatestRun"]
+            lines.append(f"**Newly broken ({len(nb)}):** {', '.join(nb[:6])}")
+            lines.append("")
+
     lines += ["## Suggested next steps"]
     if s.get("failed"):
-        lines.append("1. Run pulse-analyze-failures to cluster failures and get a fix plan.")
+        lines.append("1. Triage the top failure group above (pulse_get_test on any listed id for full detail)")
+        lines.append("2. Use pulse_diagnose on the largest group's first test for retry/history/trace evidence")
+        lines.append("3. Re-run the failing test locally to reproduce")
     else:
-        lines.append("1. All green — consider archiving this run and watching durationTrend via pulse_get_performance.")
+        lines.append("1. All green — consider archiving this run and keeping an eye on pulse_get_performance's duration watch.")
+        if flaky_tests:
+            lines.append(f"2. Flaky watch: {flaky_tests[0]['name']} misbehaved {flaky_tests[0]['flakeRatePercent']}% of its recent runs — fix before it blocks someone.")
     return {"format": "markdown", "text": "\n".join(lines),
             "hint": "Ready to paste into Slack/email."}
+
+
+def brief_text_for_cli(output_dir=None) -> str:
+    """Plain-markdown brief for CLI emitters (--step-summary, PR comment).
+
+    Shares ONE formatter with the MCP tool. Accepts an outputDir override so
+    gate/notify CLIs can point at any report directory. The report cache is
+    keyed on absolute path + mtime, so switching OUTPUT_DIR needs a reset.
+    """
+    global OUTPUT_DIR
+    old_dir = OUTPUT_DIR
+    try:
+        if output_dir:
+            OUTPUT_DIR = Path(output_dir).resolve()
+            _cache.update({"path": None, "mtime": None, "data": None})
+        report = _load_report()
+        return t_brief(report, None)["text"]
+    finally:
+        OUTPUT_DIR = old_dir
+        _cache.update({"path": None, "mtime": None, "data": None})
 
 TOOL_FUNCS = {
     "pulse_get_summary": t_summary,

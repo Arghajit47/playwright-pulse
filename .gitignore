@@ -32,3 +32,5 @@ Thumbs.db
 # Report outputs
 pulse-report/
 test-results/
+
+tsconfig.tsbuildinfo
