@@ -23,12 +23,19 @@ let chalk = null;
 try {
   chalk = (await import("chalk")).default;
 } catch {
-  // Chain-safe no-op fallback (no node_modules / chalk missing): any property
-  // access returns another callable that also nests — chalk.green.bold(...) works.
-  chalk = new Proxy((s) => String(s), {
-    get: (t, prop) => (prop === Symbol.toPrimitive ? () => "" : t[prop] ?? t),
-    apply: (t, _this, args) => String(args[0] ?? ""),
+  // Chain-safe no-op fallback (no node_modules / chalk missing): every property
+  // access returns a fresh self-proxy, so chalk.green.bold(...) and deeper chains
+  // all degrade to plain String() calls.
+  // Chain-safe no-op fallback: a single self-referencing proxy — every property
+  // access returns the proxy itself, so chalk.green.bold(...) (and deeper) degrade
+  // to plain String() calls instead of TypeError at depth.
+  chalk = new Proxy(function chalkNoop() {}, {
+    get: (t, prop) => (prop === Symbol.toPrimitive ? () => "" : chalkRef()),
+    apply: (_t, _this, args) => String(args[0] ?? ""),
   });
+  function chalkRef() {
+    return chalk;
+  }
 }
 
 const args = process.argv.slice(2);

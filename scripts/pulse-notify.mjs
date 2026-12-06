@@ -21,7 +21,18 @@ let chalk = null;
 try {
   chalk = (await import("chalk")).default;
 } catch {
-  chalk = { red: (s) => s, green: (s) => s, yellow: (s) => s, dim: (s) => s };
+  // Chain-safe no-op fallback: every property access returns a fresh self-proxy,
+  // so chalk.yellow.bold(...) and deeper chains degrade to plain String() calls.
+  // Chain-safe no-op fallback: a single self-referencing proxy — every property
+  // access returns the proxy itself, so chalk.green.bold(...) (and deeper) degrade
+  // to plain String() calls instead of TypeError at depth.
+  chalk = new Proxy(function chalkNoop() {}, {
+    get: (t, prop) => (prop === Symbol.toPrimitive ? () => "" : chalkRef()),
+    apply: (_t, _this, args) => String(args[0] ?? ""),
+  });
+  function chalkRef() {
+    return chalk;
+  }
 }
 
 const MARKER_DEFAULT = "<!-- pulse-report-comment -->";
