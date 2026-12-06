@@ -321,14 +321,39 @@
             <br /><small style="color: #666">(Defaults: --max-flaky 0, --drift-pct 50, --drift-runs 5)</small>
           </li>
           <li>
-            <strong>Options:</strong>
-            <code>--max-flaky 2</code>,
-            <code>--drift-pct 40</code>,
-            <code>--drift-runs 10</code>,
-            <code>--baseline-ts {ISO}</code> (pin the baseline archive),
-            <code>--skip-drift</code>,
-            <code>--require-baseline</code> (exit 2 instead of silently passing when no history exists yet),
-            <code>--outputDir</code> / <code>PULSE_REPORT_DIR</code>.
+            <strong>Options:</strong> this is the complete list — all compose
+            freely in one invocation (e.g.
+            <code>npx pulse-gate --history-dir ./ci-history --max-flaky 2 --skip-drift</code>):
+            <ul>
+              <li><code>--outputDir</code> / <code>PULSE_REPORT_DIR</code> — report dir
+              holding <code>playwright-pulse-report.json</code>; default: cwd, then
+              <code>test-results/</code>, <code>playwright-report/</code></li>
+              <li><code>--history-dir &lt;dir&gt;</code> — where to <em>read</em> baseline
+              archives (<code>trend-&lt;ms&gt;.json</code> directly inside: a downloaded CI
+              artifact or mounted/shared volume); default <code>&lt;outputDir&gt;/history</code>;
+              env <code>PULSE_HISTORY_DIR</code> equivalent (also honored by MCP
+              <code>pulse_get_trends</code>); the archive <em>writer</em>
+              (<code>generate-trend</code>) still writes inside the report dir</li>
+              <li><code>--max-flaky N</code> — flake budget (default 0: any flaky test is a breach)</li>
+              <li><code>--drift-pct P</code> — duration drift threshold (default 50): breach
+              when a test's duration exceeds P% of the median of its archived durations</li>
+              <li><code>--drift-runs N</code> — archive window N for that median (clamp 2–15;
+              default 5; &lt;3 samples per test: drift safely skipped with a note)</li>
+              <li><code>--baseline-ts MS</code> — pin the baseline to a specific archive
+              epoch; default: newest archive (the current run's own newest is excluded)</li>
+              <li><code>--skip-drift</code> — turn the drift check off for this run</li>
+              <li><code>--require-baseline</code> — exit 2 hard when no archive exists,
+              instead of silently skipping newly-broken/drift checks</li>
+            </ul>
+          </li>
+          <li>
+            <strong>CI recipe (history between jobs):</strong> CI runners don't keep
+            <code>history/</code> between jobs — fetch your archives first
+            (<code>actions/download-artifact</code> / <code>aws s3 cp</code> / shared volume),
+            then point the gate at them: <code>npx pulse-gate --history-dir ./ci-history</code>.
+            Archives must be named <code>trend-&lt;ms&gt;.json</code>, directly inside that
+            directory; with none, the gate exits 2 under <code>--require-baseline</code>, or
+            passes without newly-broken/drift checks otherwise.
           </li>
           <li>
             <strong>Guards:</strong> stale-report protection — if
@@ -340,7 +365,10 @@
             <strong>CI usage:</strong>
             <code>npx pulse-gate || exit 1</code> as the final workflow step —
             combine with <code>pulse-notify --step-summary</code> so the PR
-            shows the reasons inline on the run page.
+            shows the reasons inline on the run page. This is the complete
+            option list; every option composes with every other in a single
+            invocation — <code>npx pulse-gate --help</code> is not wired (binary
+            docs live here), but all flags are documented above.
           </li>
         </ul>
         <h4>pulse-notify</h4>

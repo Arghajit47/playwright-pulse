@@ -11,6 +11,7 @@
  * Usage:
  *   npx pulse-gate                        # all defaults, reads standard report layout
  *   npx pulse-gate --max-flaky 2 --drift-pct 40 --baseline-ts <iso>
+ *   npx pulse-gate --history-dir ./ci-history   # archives fetched from a CI artifact / mounted volume
  *
  * Exit codes: 0 = pass, 1 = policy breach (reasons printed), 2 = environment error.
  */
@@ -36,6 +37,11 @@ const DRIFT_RUNS_RAW = parseInt(argValue("--drift-runs") ?? "5", 10);
 const DRIFT_RUNS = Math.min(Math.max(DRIFT_RUNS_RAW, 2), 15);
 const BASELINE_TS = argValue("--baseline-ts");
 const SKIP_DRIFT = args.includes("--skip-drift");
+// CI escape hatch: archives fetched from an artifact store or mounted volume can
+// sit anywhere — PULSE_HISTORY_DIR / --history-dir points baseline + drift reads
+// at them instead of <outputDir>/history. Files stay named trend-<ms>.json.
+const HISTORY_DIR_ENV = process.env.PULSE_HISTORY_DIR;
+const HISTORY_DIR_ARG = argValue("--history-dir");
 
 const HISTORY_FILE_PREFIX = "trend-";
 const effectiveStatus = (t) => t.final_status || t.status;
@@ -80,8 +86,13 @@ async function main() {
   const reportMtime = (await fs.stat(reportPath)).mtimeMs;
   const REQUIRE_BASELINE = args.includes("--require-baseline");
   let maxAgeNote = null;
+  // History location: --history-dir / PULSE_HISTORY_DIR lets CI point the gate at
+  // archives fetched from an artifact store or mounted volume — they need not live
+  // inside the report dir. Files are read directly (no copy), named trend-<ms>.json.
+  const historyDir = HISTORY_DIR_ENV ? path.resolve(HISTORY_DIR_ENV)
+    : HISTORY_DIR_ARG ? path.resolve(HISTORY_DIR_ARG)
+    : path.join(dir, "history");
   try {
-    const historyDir = path.join(dir, "history");
     const archiveTs = (await fs.readdir(historyDir))
       .filter((f) => f.startsWith(HISTORY_FILE_PREFIX) && f.endsWith(".json"))
       .map((f) => parseInt(f.slice(HISTORY_FILE_PREFIX.length, -5), 10))
@@ -100,7 +111,6 @@ async function main() {
   const notes = [];
 
   // ---- history ----
-  const historyDir = path.join(dir, "history");
   let history = [];
   try {
     history = (await fs.readdir(historyDir))

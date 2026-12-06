@@ -62,10 +62,18 @@ The project provides these utility commands:
 | `generate-trend`       | Analyzes historical trends in test results                                  |
 | `generate-email-report`| Generates email-friendly report versions                                    |
 | `send-email`           | Generates email-friendly report versions & Distributes report via email                                               |
-| `pulse-gate`           | CI quality gate — exits 1 on newly-broken vs baseline, flake budget (--max-flaky), or duration drift (--drift-pct); `--skip-drift`, `--baseline-ts`, `--require-baseline` supported; stale-report guard exits 2 |
-| `pulse-notify`         | GitHub emitters: `--step-summary` appends the run brief to $GITHUB_STEP_SUMMARY; `--pr-comment` posts/updates the brief on the PR |
+| `pulse-gate`           | CI quality gate — exits 1 on newly-broken vs baseline, flake budget (`--max-flaky`), or duration drift (`--drift-pct`); `--history-dir` reads archives from anywhere (CI artifact / mounted volume; env `PULSE_HISTORY_DIR`), `--skip-drift`, `--baseline-ts`, `--require-baseline`; stale-report guard exits 2. Complete option list — all flags compose in one call |
+| `pulse-notify`         | GitHub emitters: `--step-summary` appends the run brief to $GITHUB_STEP_SUMMARY; `--pr-comment` posts/updates the brief on the PR (marker-keyed, never duplicated) |
 
 Run with `npm run <command>`
+
+**CI history between jobs** (both `pulse-gate` and MCP `pulse_get_trends`): runner disks are
+ephemeral — fetch your archives first (`actions/download-artifact`, object-store copy, or a
+mounted shared volume) and point the reader at them with `npx pulse-gate --history-dir ./ci-history`
+(or `PULSE_HISTORY_DIR` env). Files must be named `trend-<ms>.json`, directly inside that
+directory; with none, gate exits 2 under `--require-baseline`, or passes without
+newly-broken/drift checks otherwise. The archive writer (`generate-trend`) still writes
+inside the report dir — only the reader moved.
 
 ## 🛠️ How It Works
 

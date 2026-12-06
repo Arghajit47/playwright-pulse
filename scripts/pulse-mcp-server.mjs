@@ -265,7 +265,11 @@ function stepsTimeline(t, maxSteps = MAX_STEPS) {
 // ============================================================
 
 async function loadHistoryRuns(dir, maxRuns = 15) {
-  const historyDir = path.join(dir, HISTORY_SUBDIR);
+  // CI escape hatch: archives fetched from an artifact store/volume can sit
+  // anywhere; PULSE_HISTORY_DIR points trends data at them instead of
+  // <outputDir>/history (same contract as pulse-gate --history-dir).
+  const override = process.env.PULSE_HISTORY_DIR;
+  const historyDir = override ? path.resolve(override) : path.join(dir, HISTORY_SUBDIR);
   let timestamps = [];
   try {
     timestamps = (await fs.readdir(historyDir))

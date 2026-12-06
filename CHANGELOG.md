@@ -1,5 +1,9 @@
 # 📜 Changelog
 
+## **Version 0.3.7 (unreleased)**
+
+- **`pulse-gate --history-dir` + `PULSE_HISTORY_DIR` — CI history no longer needs to live inside the report dir**: runner disks are ephemeral; fetch your baseline archives (`actions/download-artifact`, object-store copy, mounted shared volume) and point the gate at them directly (`npx pulse-gate --history-dir ./ci-history`). Files stay `trend-<ms>.json`, read from that directory without copying. With no archives: exit 2 under `--require-baseline`, else pass without newly-broken/drift checks. The MCP `pulse_get_trends` honors the same `PULSE_HISTORY_DIR` env (trends across the fetched archives). The archive *writer* (`generate-trend`) is unchanged and still writes inside the report dir — only the reader moved.
+
 ## **Version 0.3.6**
 
 **🚀 Update Highlights**
