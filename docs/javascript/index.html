@@ -152,6 +152,55 @@
             bottlenecks, and failure patterns.
           </li>
         </ul>
+        <h2 id="new-features"><span style="color: #e05d44">🆕</span> What's New</h2>
+        <p>
+          The latest release turns Pulse from a report you read into a
+          pipeline you can enforce — a quality gate, native GitHub
+          notifications, and deeper failure intelligence, all reusing the run
+          history Pulse already archives.
+        </p>
+        <ul>
+          <li>
+            <strong>CI Quality Gate (<code>pulse-gate</code>):</strong> A
+            dedicated command that <em>blocks the workflow</em> (exit 1) when
+            quality policy is breached — a test newly broken vs the baseline
+            archive, flaky tests over a budget
+            (<code>--max-flaky</code>), or a test running
+            <code>&gt;--drift-pct</code> slower than its recent median
+            duration. Environment errors exit 2 so CI can tell "policy failed"
+            from "misconfigured".
+          </li>
+          <li>
+            <strong>GitHub Emitters (<code>pulse-notify</code>):</strong>
+            <code>--step-summary</code> appends the run brief to
+            <code>$GITHUB_STEP_SUMMARY</code> so the brief renders natively on
+            the Actions run page; <code>--pr-comment</code> posts — or updates
+            the existing — Pulse comment on the pull request.
+          </li>
+          <li>
+            <strong>Stability Scorecard:</strong>
+            <code>pulse_get_trends</code> now returns a run-window
+            <code>stabilityScore</code> (0–100), a per-test
+            <code>flakeRatePercent</code> (the Pareto list of your least
+            trustworthy tests), and a cumulative <code>failureLedger</code>
+            (average failures per run, net status change).
+          </li>
+          <li>
+            <strong>Failure Playbook:</strong> Failure groups now carry a
+            <code>playbookHint</code> mapping the failure signature to a
+            remediation strategy (timeout → poll windows/races, locator →
+            stale selectors, network → reachability/CORS/mocks…). The same
+            hints render inside the run brief, so both the AI fixing the test
+            and the human reading the PR start with a strategy, not a raw
+            stack trace.
+          </li>
+        </ul>
+        <p>
+          See <a href="reporters-scripts.html">Reporters &amp; Scripts</a> for
+          the full command reference, and
+          <a href="mcp.html">MCP Server</a> for the new trends and failure-group
+          fields.
+        </p>
       </section>
 
       <section id="installation">

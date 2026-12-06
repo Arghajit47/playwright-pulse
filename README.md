@@ -16,6 +16,26 @@ _The ultimate Playwright reporter — Interactive dashboard with historical tren
 
 ## **Documentation**: [Pulse Report](https://arghajit47.github.io/playwright-pulse/)
 
+## 🆕 What's New
+
+The latest release turns Pulse from a report you read into a pipeline you can enforce — all features below reuse the run history Pulse already archives, with zero new dependencies.
+
+| Command / Field | What it does |
+|-----------------|--------------|
+| `pulse-gate` | **CI quality gate — blocks the workflow (exit 1)** when: a test is newly broken vs the baseline archive, flaky tests exceed `--max-flaky` (default 0), or a test is `> --drift-pct` (default 50%) slower than its median over the last `--drift-runs` (default 5) archives. Misconfiguration exits 2 so CI can distinguish "policy failed" from "setup broken". |
+| `pulse-notify --step-summary` | Appends the run brief to `$GITHUB_STEP_SUMMARY` — the brief renders natively on the Actions run page. Zero credentials. |
+| `pulse-notify --pr-comment` | Posts — or updates the existing — Pulse brief comment on the PR (no duplicate spam). Auth: `GITHUB_TOKEN` in Actions, stored git credential locally. |
+| `stabilityScore` | Run-window stability 0–100 in `pulse_get_trends` (MCP). |
+| `flakeRatePercent` | Per-test flake rate — the Pareto list of your least trustworthy tests. |
+| `failureLedger` | Cumulative accounting: avg failures/run, net status change across the archived window. |
+| `playbookHint` | Every failure group now maps its signature to a remediation strategy (timeout → poll windows/races, locator → stale selectors, network → reachability/CORS/mocks…). Rendered in the run brief. |
+
+A typical CI tail step — enforce, then explain, inline:
+
+```bash
+npx pulse-gate && npx pulse-notify --step-summary
+```
+
 ## Available Scripts
 
 The project provides these utility commands:
