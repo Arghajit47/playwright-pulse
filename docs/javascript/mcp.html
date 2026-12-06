@@ -154,7 +154,7 @@
             </tr>
             <tr>
               <td><code>pulse_get_trends</code></td>
-              <td>Pass-rate history, consistently flaky tests, tests newly broken in the latest run</td>
+              <td>Pass-rate history, <code>stabilityScore</code> (0–100 per window), per-test <code>flakeRatePercent</code> on each flaky test, a cumulative <code>failureLedger</code> (avg failures/run, net status change), tests newly broken in the latest run</td>
             </tr>
             <tr>
               <td><code>pulse_inspect_trace</code></td>

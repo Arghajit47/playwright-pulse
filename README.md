@@ -28,6 +28,8 @@ The project provides these utility commands:
 | `generate-trend`       | Analyzes historical trends in test results                                  |
 | `generate-email-report`| Generates email-friendly report versions                                    |
 | `send-email`           | Generates email-friendly report versions & Distributes report via email                                               |
+| `pulse-gate`           | CI quality gate — exits 1 on newly-broken vs baseline, flake budget (--max-flaky), or duration drift (--drift-pct); `--skip-drift`, `--baseline-ts` supported|
+| `pulse-notify`         | GitHub emitters: `--step-summary` appends the run brief to $GITHUB_STEP_SUMMARY; `--pr-comment` posts/updates the brief on the PR |
 
 Run with `npm run <command>`
 

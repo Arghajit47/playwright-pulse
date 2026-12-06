@@ -167,6 +167,15 @@ async function main() {
   const flakyNames = (trends.flakyTests || []).map((f) => f.name);
   check("trends: flaky test detected (payment)", flakyNames.includes("payment fails gracefully"), JSON.stringify(flakyNames));
   check("trends: newlyBroken has login", (trends.newlyBrokenInLatestRun || []).some((k) => k.startsWith("login flow works")), JSON.stringify(trends.newlyBrokenInLatestRun));
+  check("trends: stabilityScore 0-100", typeof trends.stabilityScore === "number" && trends.stabilityScore >= 0 && trends.stabilityScore <= 100, `got ${trends.stabilityScore}`);
+  check("trends: flaky entries carry flakeRatePercent", (trends.flakyTests || []).every((f) => typeof f.flakeRatePercent === "number"), JSON.stringify(trends.flakyTests || []).slice(0, 200));
+  check("trends: failureLedger present for 2 runs", typeof trends.failureLedger === "object" && trends.failureLedger?.windowRuns === 2, JSON.stringify(trends.failureLedger || {}));
+
+  // --- failure groups carry playbook hints ---
+  r = await call({ jsonrpc: "2.0", id: 145, method: "tools/call", params: { name: "pulse_get_failure_groups", arguments: {} } });
+  const groups = JSON.parse(r.result?.content?.[0]?.text || "{}");
+  check("groups: every group has playbookHint or null", (groups.groups || []).every((g) => typeof g.playbookHint === "string" || g.playbookHint === null), JSON.stringify(groups.groups || []).slice(0, 300));
+  check("groups: timeout signature maps to a hint", (groups.groups || []).some((g) => g.playbookHint && /Timeout/i.test(g.playbookHint)), JSON.stringify((groups.groups || []).map((g) => g.playbookHint)).slice(0, 200));
 
   // --- prompts ---
   r = await call({ jsonrpc: "2.0", id: 15, method: "prompts/list" });

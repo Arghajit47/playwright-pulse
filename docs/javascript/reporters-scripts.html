@@ -308,6 +308,55 @@
             <br /><small style="color: #666">(Overrides config setting)</small>
           </li>
         </ul>
+        <h4>pulse-gate</h4>
+        <ul>
+          <li>
+            <strong>Purpose:</strong> CI quality gate. Exits 1 (blocking the
+            workflow) when the run breaches policy: a test newly broken vs the
+            baseline archive, flaky tests over budget, or a test slower than
+            its recent median duration by more than the drift percentage.
+          </li>
+          <li>
+            <strong>Basic Command:</strong> <code>npx pulse-gate</code>
+            <br /><small style="color: #666">(Defaults: --max-flaky 0, --drift-pct 50, --drift-runs 5)</small>
+          </li>
+          <li>
+            <strong>Options:</strong>
+            <code>--max-flaky 2</code>,
+            <code>--drift-pct 40</code>,
+            <code>--drift-runs 10</code>,
+            <code>--baseline-ts {ISO}</code> (pin the baseline archive),
+            <code>--skip-drift</code>,
+            <code>--outputDir</code> / <code>PULSE_REPORT_DIR</code>.
+          </li>
+          <li>
+            <strong>CI usage:</strong>
+            <code>npx pulse-gate || exit 1</code> as the final workflow step —
+            combine with <code>pulse-notify --step-summary</code> so the PR
+            shows the reasons inline on the run page.
+          </li>
+        </ul>
+        <h4>pulse-notify</h4>
+        <ul>
+          <li>
+            <strong>Purpose:</strong> GitHub emitters for the run brief (the
+            same markdown the MCP <code>pulse_get_brief</code> produces).
+          </li>
+          <li>
+            <strong>Step summary:</strong>
+            <code>npx pulse-notify --step-summary</code> appends the brief to
+            <code>$GITHUB_STEP_SUMMARY</code> — it renders natively on the
+            Actions run page. Outside Actions it prints the brief instead.
+          </li>
+          <li>
+            <strong>PR comment:</strong>
+            <code>npx pulse-notify --pr-comment [--pr {N}]</code> posts the
+            brief to the pull request and UPDATES the existing Pulse comment
+            (marker-tagged) on subsequent pushes instead of spamming new ones.
+            Auth: <code>GH_TOKEN</code>/<code>GITHUB_TOKEN</code> env, or the
+            host's stored git credential.
+          </li>
+        </ul>
       </section>
     </main>
   </div>

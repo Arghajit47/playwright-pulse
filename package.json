@@ -18,6 +18,11 @@
     "playwright-pulse",
     "playwright-pulse-report",
     "report",
+    "ci-gate",
+    "quality-gate",
+    "pulse-gate",
+    "pulse-notify",
+    "flaky-test",
     "email-report",
     "send-report",
     "email",
@@ -51,7 +56,9 @@
     "generate-email-report": "scripts/generate-email-report.mjs",
     "generate-trend": "scripts/generate-trend.mjs",
     "pulse-logo": "scripts/terminal-logo.mjs",
-    "pulse-mcp": "scripts/pulse-mcp-server.mjs"
+    "pulse-mcp": "scripts/pulse-mcp-server.mjs",
+    "pulse-gate": "scripts/pulse-gate.mjs",
+    "pulse-notify": "scripts/pulse-notify.mjs"
   },
   "exports": {
     ".": {
@@ -67,6 +74,8 @@
     "report:generate": "node ./scripts/generate-report.mjs",
     "report:merge": "node ./scripts/merge-pulse-report.mjs",
     "report:email": "node ./scripts/sendReport.mjs",
+    "gate": "node ./scripts/pulse-gate.mjs",
+    "notify:summary": "node ./scripts/pulse-notify.mjs --step-summary",
     "report:minify": "node ./scripts/generate-email-report.mjs",
     "generate-trend": "node ./scripts/generate-trend.mjs"
   },

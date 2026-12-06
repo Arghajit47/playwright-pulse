@@ -25,6 +25,7 @@ import * as fs from "fs/promises";
 import * as path from "path";
 import * as readline from "readline";
 import * as zlib from "zlib";
+import { pathToFileURL } from "url";
 import { getReporterConfig } from "./config-reader.mjs";
 
 const SERVER_NAME = "playwright-pulse-mcp";
@@ -61,6 +62,11 @@ function parseOutputDirArg() {
     if (args[i] === "--outputDir" || args[i] === "-o") return args[i + 1];
   }
   return null;
+}
+
+/** Programmatic override for CLI consumers of this module (briefTextForCli). */
+function reportDirSetTo(dir) {
+  reportDir = path.resolve(dir);
 }
 
 /** Printed MCP config: pass BOTH dir and report filename so a client
@@ -617,6 +623,26 @@ async function toolGetTest(args) {
   };
 }
 
+/** Signature → remediation playbook. The agent (or human) executing a fix
+ *  saves the strategy-derivation step: match the failure signature class,
+ *  apply the hint. Ordered — first match wins; check most specific first. */
+const PLAYBOOK = [
+  [/timeout.*(exceeded|of .*ms)|waiting for/i, "Timeout: verify the waitFor/expect poll window matches realistic app latency; check for slow resources, race conditions, or a selector that never resolves. Consider test.step tracing to see which await is stuck."],
+  [/(no element|locator|waiting for locator|failed to find|not found|not visible)/i, "Locator: element missing — is the selector stale (renamed/moved UI), behind a loading state, or does an earlier action (auth, navigation) need to complete first? Re-run with trace to see DOM state at failure."],
+  [/(network|request|fetch|api).*(failed|error|abort)|ERR_|ECONN|net::/i, "Network: the app under test lost a request — check the endpoint's availability from CI, auth token expiry, CORS, and whether the test depends on external third parties. Prefer route() mocks for determinism."],
+  [/(assert|expect|to be|to have|received)/i, "Assertion: the app rendered but wrong state — decide if the expectation or the app is wrong. If data-driven, check fixture/test data drift; if visual, compare a screenshot from a passing run."],
+  [/pointer|intercept|click.*intercepted|obscures|overlay/i, "Interaction: the element was covered or moved — an overlay/toast/spinner intercepted the pointer. Wait for dismissal, or scope the selector to the stable parent."],
+  [/navigation|page\.goto|ERR_NAME|dns/i, "Navigation: page failed to load — verify baseURL reachability in CI, DNS, and that no server-side warmup is required."],
+  [/detached|stale|element is not attached/i, "Detached: the DOM node was replaced mid-action (re-render, frame reload). Wait for the network/render to settle, then re-query the locator instead of reusing a handle."],
+];
+
+function playbookHint(signature) {
+  for (const [re, hint] of PLAYBOOK) {
+    if (re.test(signature)) return hint;
+  }
+  return null;
+}
+
 async function toolGetFailureGroups(args = {}) {
   // Accept an injected report snapshot (used by toolGetBrief so the brief's
   // headline and failure section describe the same run); standalone calls load.
@@ -629,7 +655,7 @@ async function toolGetFailureGroups(args = {}) {
   for (const t of failures) {
     const sig = normalizeSignature(t.errorMessage);
     if (!groups.has(sig)) {
-      groups.set(sig, { signature: sig, count: 0, testIds: [], sampleTest: t.name });
+      groups.set(sig, { signature: sig, count: 0, testIds: [], sampleTest: t.name, playbookHint: playbookHint(sig) });
     }
     const g = groups.get(sig);
     g.count++;
@@ -855,12 +881,29 @@ async function toolGetTrends(args) {
     }
   }
   const flakyTests = [];
+  let totalOutcomeObs = 0, totalFailedObs = 0;
   for (const [key, a] of appearance) {
+    totalOutcomeObs += a.total;
+    totalFailedObs += a.failed;
     if (a.total >= 2 && a.failed > 0 && a.ok > 0) {
-      flakyTests.push({ name: a.sampleName, identity: key, failedIn: a.failed, ofLastRuns: a.total });
+      flakyTests.push({
+        name: a.sampleName,
+        identity: key,
+        failedIn: a.failed,
+        ofLastRuns: a.total,
+        // Flake rate: share of recent runs where this identity misbehaved
+        // (failed or flaky) — the Pareto number teams act on.
+        flakeRatePercent: Math.round(((a.failed + (a.flaky || 0)) / a.total) * 1000) / 10,
+      });
     }
   }
-  flakyTests.sort((x, y) => y.failedIn - x.failedIn);
+  flakyTests.sort((x, y) => (y.flakeRatePercent ?? 0) - (x.flakeRatePercent ?? 0) || y.failedIn - x.failedIn);
+
+  // Run-level stability score (0–100): penalty = 1 per failed + 0.5 per flaky
+  // per observation, capped so a tiny sample can't produce a perfect 100.
+  const stabilityScore = totalOutcomeObs
+    ? Math.max(0, Math.round((1 - Math.min(1, (totalFailedObs * 1.0) / totalOutcomeObs)) * 100))
+    : null;
 
   // Newly broken: failed in the newest run, passed in the run before it
   const newlyBroken = [];
@@ -874,10 +917,25 @@ async function toolGetTrends(args) {
     }
   }
 
+  // Failure-budget ledger: cumulative introduced-by-instability vs sustained
+  // breakage across the archived window — retros get numbers, not vibes.
+  const first = runSummaries[0], last = runSummaries[runSummaries.length - 1];
+  const ledger = perRun.length >= 2 ? {
+    windowRuns: perRun.length,
+    firstRun: first?.timestamp,
+    lastRun: last?.timestamp,
+    cumulativeFailedObservations: totalFailedObs,
+    uniqueFlakyIdentities: flakyTests.length,
+    avgFailuresPerRun: Math.round((totalFailedObs / perRun.length) * 100) / 100,
+    netStatusChange: (last?.failed ?? 0) - (first?.failed ?? 0), // negative = improved
+  } : null;
+
   return {
     historyRuns: perRun.length,
     runs: runSummaries,
+    stabilityScore,
     flakyTests: flakyTests.slice(0, 20),
+    failureLedger: ledger,
     newlyBrokenInLatestRun: newlyBroken.slice(0, 20),
     hint: newlyBroken.length
       ? "Some tests newly broke in the latest run — prime candidates for triage."
@@ -1196,6 +1254,7 @@ async function toolGetBrief(args) {
     lines.push(`${groups.totalFailures} failure(s) across ${groups.uniqueCauses} unique root cause(s):`);
     for (const g of groups.groups.slice(0, 5)) {
       lines.push(`- \`${g.signature}\` — ${g.count} test(s): ${g.testIds.slice(0, 4).join(", ")}${g.count > 4 ? ", …" : ""}`);
+      if (g.playbookHint) lines.push(`  ↳ ${g.playbookHint}`);
     }
     lines.push("");
     // Newly broken for the "what changed" section
@@ -1224,6 +1283,26 @@ async function toolGetBrief(args) {
     text: lines.join("\n"),
     hint: "Ready to paste into Slack/email. Data is compacted for human reading; use the raw tools for deeper detail.",
   };
+}
+
+// ============================================================
+// Reusable brief emission (CLI --step-summary + MCP share this)
+// ============================================================
+export async function buildBriefMarkdown(dirOverride) {
+  // Same one-snapshot contract as the MCP toolGetBrief: everything describes
+  // the same generation of the report file.
+  const reportDir = dirOverride ? path.resolve(dirOverride) : null;
+  if (reportDir) {
+    reportDirSetTo(reportDir);
+  }
+  return await toolGetBrief({});
+}
+
+/** Standup brief as plain markdown lines, exported for the CLI emitters
+ *  (--step-summary, PR comment) so all surfaces share ONE formatter. */
+export async function briefTextForCli(dirOverride) {
+  const brief = await buildBriefMarkdown(dirOverride);
+  return brief.text;
 }
 
 // ============================================================
@@ -1658,7 +1737,13 @@ async function main() {
   debug(`report dir: ${reportDir}`);
 }
 
-main().catch((e) => {
-  process.stderr.write(`[pulse-mcp] fatal: ${e.stack}\n`);
-  process.exit(1);
-});
+// Run the MCP loop only when this file IS the entry point — importing the
+// module from CLI emitters (pulse-notify/step-summary) must not start the
+// stdio server or steal the consumer's stdin.
+const isMain = process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url;
+if (isMain) {
+  main().catch((e) => {
+    process.stderr.write(`[pulse-mcp] fatal: ${e.stack}\n`);
+    process.exit(1);
+  });
+}
