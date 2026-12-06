@@ -30,11 +30,21 @@ The latest release turns Pulse from a report you read into a pipeline you can en
 | `failureLedger` | Cumulative accounting: avg failures/run, net status change across the archived window. |
 | `playbookHint` | Every failure group now maps its signature to a remediation strategy (timeout → poll windows/races, locator → stale selectors, network → reachability/CORS/mocks…). Rendered in the run brief. |
 
-A typical CI tail step — enforce, then explain, inline:
+A typical CI tail — enforce, then explain (in two steps so the summary is
+published even when the gate rejects the run, and the gate's exit codes
+0/1/2 are preserved for the pipeline):
 
-```bash
-npx pulse-gate && npx pulse-notify --step-summary
-```
+\`\`\`yaml
+- name: Quality gate
+  run: npx pulse-gate
+- name: Publish brief
+  if: always()
+  run: npx pulse-notify --step-summary
+\`\`\`
+
+(\`npx pulse-gate && npx pulse-notify --step-summary\` works too, but chaining
+with \`&&\` skips the brief on a policy breach and \`|| exit 1\` masks the gate's
+exit 2 — prefer the two-step form.)
 
 ### ⚙️ Opt-in by design — nothing runs automatically
 
@@ -65,7 +75,7 @@ The project provides these utility commands:
 | `pulse-gate`           | CI quality gate — exits 1 on newly-broken vs baseline, flake budget (`--max-flaky`), or duration drift (`--drift-pct`); `--history-dir` reads archives from anywhere (CI artifact / mounted volume; env `PULSE_HISTORY_DIR`), `--skip-drift`, `--baseline-ts`, `--require-baseline`; stale-report guard exits 2. Complete option list — all flags compose in one call |
 | `pulse-notify`         | GitHub emitters: `--step-summary` appends the run brief to $GITHUB_STEP_SUMMARY; `--pr-comment` posts/updates the brief on the PR (marker-keyed, never duplicated) |
 
-Run with `npm run <command>`
+Run the binaries with npx (`npx pulse-gate`, `npx pulse-notify …`) after installing the package; this repo's manifest also exposes convenience npm scripts — `npm run gate`, `npm run notify:summary`.
 
 **CI history between jobs** (both `pulse-gate` and MCP `pulse_get_trends`): runner disks are
 ephemeral — fetch your archives first (`actions/download-artifact`, object-store copy, or a
@@ -233,7 +243,7 @@ Omit `--outputDir` to auto-detect from your `playwright.config.ts` (or set the `
 | `pulse_get_attachment`     | Lists screenshots/videos/traces with paths; can return the screenshot image itself                     |
 | `pulse_get_trace`          | Playwright trace path + the `npx playwright show-trace` command to open it                              |
 | `pulse_get_trends`         | Pass-rate history, consistently flaky tests, tests newly broken in the latest run                       |
-| `pulse_inspect_trace`      | **Reads inside the trace.zip**: full action timeline with selectors, durations, source lines, and the failing action's error — no other reporter does this for agents |
+| `pulse_inspect_trace`      | **Reads inside the trace.zip**: up to the first 30 timeline actions (selectors, durations, source lines) plus a capped failure list ending in the failing action's error — no other reporter does this for agents |
 | `pulse_diagnose`           | One-call triage: error evidence + retry-drift (flake indicator) + cross-run recurrence + trace evidence  |
 | `pulse_compare_runs`       | What changed vs the last run: newly broken / fixed / still broken                                       |
 | `pulse_get_performance`    | Slowest tests & steps, CI time wasted on retries, per-test duration trend ("login got 38% slower")      |

@@ -90,29 +90,43 @@ function printedMcpConfig(dir) {
 }
 
 async function resolveReportDir() {
-  if (reportDir) return reportDir;
-  const fromArg = parseOutputDirArg();
-  const fromEnv = process.env.PULSE_REPORT_DIR;
-  if (fromArg || fromEnv) {
-    // Explicit dir from CLI flag or env: keep the configured report filename
-    // (when the config reader knows it) so an explicit --outputDir does not
-    // lose a custom outputFile from playwright.config.* .
-    reportDir = path.resolve(fromArg || fromEnv);
-    try {
+  // Dir and filename resolve as ONE awaited unit: callers never observe a
+  // half-warmed state (dir set, filename still default) that could read the
+  // wrong report file.
+  if (resolvePromise) return resolvePromise;
+  resolvePromise = (async () => {
+    const fromArg = parseOutputDirArg();
+    const fromEnv = process.env.PULSE_REPORT_DIR;
+    if (fromArg || fromEnv) {
+      // Explicit dir from CLI flag or env: keep the configured report filename
+      // (when the config reader knows it) so an explicit --outputDir does not
+      // lose a custom outputFile from playwright.config.* .
+      reportDir = path.resolve(fromArg || fromEnv);
+      await resolveReportFile();
+    } else {
       const config = await getReporterConfig(null);
-      if (config?.outputFile) reportFile = config.outputFile;
-    } catch (e) {
-      debug(`config read for outputFile deferred: ${e.message}`);
+      reportDir = config.outputDir;
+      if (config.outputFile) reportFile = config.outputFile;
     }
-  } else {
-    const config = await getReporterConfig(null);
-    reportDir = config.outputDir;
-    if (config.outputFile) reportFile = config.outputFile;
-  }
-  return reportDir;
+    return reportDir;
+  })();
+  return resolvePromise;
 }
 
-let cache = { mtimeMs: -1, data: null };
+let resolvePromise = null;
+
+async function resolveReportFile() {
+  try {
+    const config = await getReporterConfig(null);
+    if (config?.outputFile) reportFile = config.outputFile;
+  } catch (e) {
+    debug(`config read for outputFile deferred: ${e.message}`);
+  }
+}
+
+// Cache identity: mtime alone can miss a replaced artifact (same size+mtime /
+// mtime-preserving copy). Path + mtime + size together are the identity.
+let cache = { key: "", data: null };
 
 async function readReport() {
   const dir = await resolveReportDir();
@@ -126,7 +140,8 @@ async function readReport() {
         `(or point the server at the right directory via --outputDir or PULSE_REPORT_DIR).`
     );
   }
-  if (cache.data && stat.mtimeMs === cache.mtimeMs) {
+  const cacheKey = `${reportPath}:${stat.mtimeMs}:${stat.size}`;
+  if (cache.data && cacheKey === cache.key) {
     return { dir, report: cache.data, reportPath };
   }
   const raw = await fs.readFile(reportPath, "utf-8");
@@ -136,7 +151,7 @@ async function readReport() {
       `Report at ${reportPath} does not look like a Pulse report (missing "results" array).`
     );
   }
-  cache = { mtimeMs: stat.mtimeMs, data };
+  cache = { key: cacheKey, data };
   debug(`loaded report: ${data.results.length} tests from ${reportPath}`);
   return { dir, report: data, reportPath };
 }
@@ -886,10 +901,11 @@ async function toolGetTrends(args) {
     }
   }
   const flakyTests = [];
-  let totalOutcomeObs = 0, totalFailedObs = 0;
+  let totalOutcomeObs = 0, totalFailedObs = 0, weightedPenalty = 0;
   for (const [key, a] of appearance) {
     totalOutcomeObs += a.total;
     totalFailedObs += a.failed + a.flaky; // instability = failed AND flaky outcomes
+    weightedPenalty += a.failed * 1.0 + a.flaky * 0.5;
     if (a.total >= 2 && (a.failed > 0 || a.flaky > 0) && a.ok > 0) {
       flakyTests.push({
         name: a.sampleName,
@@ -908,7 +924,7 @@ async function toolGetTrends(args) {
   // Run-level stability score (0–100): penalty = 1 per failed + 0.5 per flaky
   // per observation, capped so a tiny sample can't produce a perfect 100.
   const stabilityScore = totalOutcomeObs
-    ? Math.max(0, Math.round((1 - Math.min(1, (totalFailedObs * 1.0) / totalOutcomeObs)) * 100))
+    ? Math.max(0, Math.round((1 - Math.min(1, weightedPenalty / totalOutcomeObs)) * 100))
     : null;
 
   // Newly broken: failed in the newest run, passed in the run before it
@@ -1173,12 +1189,16 @@ async function toolGetPerformance(args) {
 
   const totalRunMs = results.reduce((s, t) => s + (t.duration ?? 0), 0);
   // Wasted retry time: every attempt that did NOT produce the final result.
-  // retryHistory holds initial + intermediate attempts (the final successful
-  // attempt is the report-side test row), so with no retries the sum stays 0
-  // and a test that failed-then-failed-then-passed counts attempts 1 and 2.
+  // Layout truth: the report row is the initial attempt; retryHistory holds the
+  // re-attempts; the LAST re-attempt produces the final status (it is the row's
+  // final_status). So the wasted attempts = the row itself + every retry except
+  // the last. A passing retry therefore leaves row + earlier retries as waste;
+  // with no retries nothing is wasted (the single attempt IS the outcome).
   const retryWasteMs = results.reduce((s, t) => {
-    const attempts = (t.retryHistory || []).map((rh) => rh.duration ?? 0);
-    return s + attempts.reduce((r, d) => r + d, 0);
+    const retries = (t.retryHistory || []);
+    if (retries.length === 0) return s;
+    const priorAttempts = (t.duration ?? 0) + retries.slice(0, -1).reduce((r, rh) => r + (rh.duration ?? 0), 0);
+    return s + priorAttempts;
   }, 0);
 
   // Step-level slow spots across the run

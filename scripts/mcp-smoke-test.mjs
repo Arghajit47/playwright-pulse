@@ -19,8 +19,11 @@ async function main() {
   // 1. Fresh isolated report dir with a rich fixture (unique per run)
   const { REPORT_DIR, cleanup } = await prepareFixture();
 
+  // cwd = the fixture dir: a checkout cwd could carry a playwright.config that
+  // redirects report discovery (outputFile/outputDir) and confound the fixture.
   const child = spawn("node", [SERVER, "--outputDir", REPORT_DIR], {
     stdio: ["pipe", "pipe", "pipe"],
+    cwd: REPORT_DIR,
   });
 
   let buf = "";
@@ -219,7 +222,7 @@ async function main() {
   r = await call({ jsonrpc: "2.0", id: 22, method: "tools/call", params: { name: "pulse_get_performance", arguments: { top: 5 } } });
   const perf = JSON.parse(r.result?.content?.[0]?.text || "{}");
   check("performance: slowestTests sorted", (perf.slowestTests || [])[0]?.durationMs >= (perf.slowestTests || [])[1]?.durationMs, JSON.stringify(perf.slowestTests || []).slice(0, 200));
-  check("performance: retryWastedMs > 0", perf.retryWastedMs === 2200, JSON.stringify({ rw: perf.retryWastedMs }));
+  check("performance: retryWastedMs = 2300 (row 1200 + first retry 1100; the outcome-determining last retry is not waste)", perf.retryWastedMs === 2300, JSON.stringify({ rw: perf.retryWastedMs }));
   check("performance: durationTrendWatch has login (+38%)", (perf.durationTrendWatch || []).some((w) => w.name === "login flow works" && w.changePct === 38), JSON.stringify(perf.durationTrendWatch || []));
   check("performance: slowSteps aggregated", (perf.slowestSteps || []).length >= 1, JSON.stringify(perf.slowestSteps || []).slice(0, 200));
 

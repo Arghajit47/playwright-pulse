@@ -17,6 +17,7 @@
  */
 import * as fs from "fs/promises";
 import path from "path";
+import { getReporterConfig } from "./config-reader.mjs";
 
 let chalk = null;
 try {
@@ -30,13 +31,47 @@ function argValue(flag) {
   const i = args.indexOf(flag);
   return i >= 0 ? args[i + 1] : undefined;
 }
-const MAX_FLAKY = parseInt(argValue("--max-flaky") ?? "0", 10);
-const DRIFT_PCT = parseFloat(argValue("--drift-pct") ?? "50");
+function argIndex(flag) {
+  return args.indexOf(flag);
+}
+// Numeric-operand validation: an ABSENT flag keeps its default; a PRESENT flag
+// with a missing/invalid operand is a misconfiguration (exit 2), never a
+// silent fallback — NaN would otherwise disable the check it feeds.
+function numInt(flag, fallback) {
+  const i = argIndex(flag);
+  if (i < 0) return fallback;
+  const raw = args[i + 1];
+  if (raw == null) return NaN; // flag present, operand missing
+  const n = parseInt(raw, 10);
+  return Number.isFinite(n) && String(n) === raw.trim() ? n : NaN;
+}
+function numFloat(flag, fallback) {
+  const i = argIndex(flag);
+  if (i < 0) return fallback;
+  const raw = args[i + 1];
+  if (raw == null) return NaN;
+  const n = parseFloat(raw);
+  return Number.isFinite(n) ? n : NaN;
+}
+const MAX_FLAKY = numInt("--max-flaky", 0);
+const DRIFT_PCT = numFloat("--drift-pct", 50);
 // Keep the raw request for reporting; clamp only what the checks actually use.
-const DRIFT_RUNS_RAW = parseInt(argValue("--drift-runs") ?? "5", 10);
-const DRIFT_RUNS = Math.min(Math.max(DRIFT_RUNS_RAW, 2), 15);
+const DRIFT_RUNS_RAW = numInt("--drift-runs", 5);
+const DRIFT_RUNS = Number.isFinite(DRIFT_RUNS_RAW) ? Math.min(Math.max(DRIFT_RUNS_RAW, 2), 15) : NaN;
 const BASELINE_TS = argValue("--baseline-ts");
 const SKIP_DRIFT = args.includes("--skip-drift");
+
+// Fail fast on malformed configuration — before any report is read.
+{
+  const bad = [];
+  if (Number.isNaN(MAX_FLAKY)) bad.push("--max-flaky expects an integer");
+  if (Number.isNaN(DRIFT_PCT)) bad.push("--drift-pct expects a number");
+  if (Number.isNaN(DRIFT_RUNS_RAW)) bad.push("--drift-runs expects an integer (2–15)");
+  if (bad.length > 0) {
+    console.error(chalk.red(`pulse-gate: ${bad.join("; ")}`));
+    process.exit(2);
+  }
+}
 // CI escape hatch: archives fetched from an artifact store or mounted volume can
 // sit anywhere — PULSE_HISTORY_DIR / --history-dir points baseline + drift reads
 // at them instead of <outputDir>/history. Files stay named trend-<ms>.json.
@@ -52,8 +87,19 @@ async function resolveReportDir() {
   const argIdx = args.indexOf("--outputDir");
   const explicit = argIdx >= 0 ? args[argIdx + 1] : process.env.PULSE_REPORT_DIR;
   if (explicit) return path.resolve(explicit);
-  // Default Playwright output: walk up looking for a recent report
-  const candidates = [process.cwd(), path.join(process.cwd(), "test-results"), path.join(process.cwd(), "playwright-report")];
+  // Resolve the reporter's configured output dir/file (playwright.config outputDir /
+  // outputFile), then fall back to a candidate walk that includes the reporter's
+  // default pulse-report/. Explicit --outputDir / PULSE_REPORT_DIR remain overrides.
+  try {
+    const cfg = await getReporterConfig(null);
+    if (cfg.outputDir && cfg.outputFile) {
+      try {
+        const stat = await fs.stat(path.join(cfg.outputDir, cfg.outputFile));
+        if (stat.isFile()) return cfg.outputDir;
+      } catch { /* fall through to candidate walk */ }
+    }
+  } catch { /* config resolve is best-effort */ }
+  const candidates = [process.cwd(), path.join(process.cwd(), "test-results"), path.join(process.cwd(), "playwright-report"), path.join(process.cwd(), "pulse-report")];
   for (const c of candidates) {
     try {
       const stat = await fs.stat(path.join(c, "playwright-pulse-report.json"));
@@ -133,9 +179,11 @@ async function main() {
     }
   } else if (history.length > 0) {
     const pool = currentTs ? history.filter((ts) => ts !== currentTs) : history;
-    const pick = pool.length ? pool[pool.length - 1] : history[history.length - 1];
-    if (pick != null) {
-      baseline = JSON.parse(await fs.readFile(path.join(historyDir, `${HISTORY_FILE_PREFIX}${pick}.json`), "utf-8"));
+    // An empty pool means history contains only this run's own archive —
+    // comparing the run with itself is meaningless. Leave baseline null so the
+    // no-baseline path (note / --require-baseline exit 2) handles it.
+    if (pool.length > 0) {
+      baseline = JSON.parse(await fs.readFile(path.join(historyDir, `${HISTORY_FILE_PREFIX}${pool[pool.length - 1]}.json`), "utf-8"));
     }
   }
 
