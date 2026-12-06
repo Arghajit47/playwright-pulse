@@ -228,7 +228,7 @@
             <strong>Basic Command:</strong> <code>pulse-gate</code>
           </li>
           <li>
-            <strong>Options:</strong> <code>--max-flaky 2</code>, <code>--drift-pct 40</code>, <code>--drift-runs 10</code>, <code>--history-dir</code> (read archives from any directory — S3 mount, downloaded CI artifact, shared volume; files named <code>trend-*.json</code> directly inside; env <code>PULSE_HISTORY_DIR</code> works too), <code>--baseline-ts</code>, <code>--skip-drift</code>, <code>--require-baseline</code> (hard-stop when no baseline archive exists), <code>--outputDir</code>.
+            <strong>Options:</strong> <code>--max-flaky 2</code>, <code>--drift-pct 40</code>, <code>--drift-runs 10</code>, <code>--history-dir</code> (read archives from any directory — downloaded CI artifact, mounted/shared volume; files named <code>trend-*.json</code> directly inside; env <code>PULSE_HISTORY_DIR</code> works too), <code>--baseline-ts</code>, <code>--skip-drift</code>, <code>--require-baseline</code> (hard-stop when no baseline archive exists), <code>--outputDir</code>.
           </li>
           <li>
             <strong>Guards:</strong> refuses a report older than the newest archive (STALE REPORT, exit 2) — regenerate before gating; drift needs ≥3 archived samples per test (median of less is noise, noted and skipped).
@@ -240,13 +240,13 @@
         <h4>pulse-notify</h4>
         <ul>
           <li>
-            <strong>Purpose:</strong> GitHub emitters for the run brief. <code>pulse-notify --step-summary</code> appends the brief to <code>$GITHUB_STEP_SUMMARY</code> (prints it locally with a notice). <code>pulse-notify --pr-comment [--pr N]</code> posts/updates a PR comment keyed by the Pulse marker — one persistent comment, never duplicated (marker-only match handles both bot and user credentials).
+            <strong>Purpose:</strong> CI emitters for the run brief — GitHub, GitLab and Bitbucket all supported (<code>--provider github|gitlab|bitbucket</code>; auto-detected from the origin remote, override when needed). <code>pulse-notify --step-summary</code> appends the brief to <code>$GITHUB_STEP_SUMMARY</code> (prints it locally with a notice). <code>pulse-notify --pr-comment [--pr N]</code> posts/updates one PR/MR comment keyed by the Pulse marker — never duplicated (marker-only match, bot or user credentials, any provider).
           </li>
           <li>
-            <strong>Basic Command:</strong> <code>pulse-notify --step-summary</code> · <code>pulse-notify --pr-comment --pr 1</code>
+            <strong>Basic Command:</strong> <code>pulse-notify --step-summary</code> · <code>pulse-notify --pr-comment --pr 1</code> · <code>pulse-notify --pr-comment --pr 42 --provider gitlab</code>
           </li>
           <li>
-            <strong>Auth:</strong> <code>GH_TOKEN</code>/<code>GITHUB_TOKEN</code> env, or the host's git credential helper. Repo from <code>GITHUB_REPOSITORY</code> or the origin remote.
+            <strong>Auth per provider:</strong> GitHub <code>GH_TOKEN</code>/<code>GITHUB_TOKEN</code> (or host git credential helper) · GitLab <code>GITLAB_TOKEN</code> (+ optional <code>GITLAB_API_URL</code> for self-hosted) · Bitbucket <code>BITBUCKET_TOKEN</code> as <code>user:app-password</code> (Basic auth, + optional <code>BITBUCKET_API_URL</code>). Repo auto-derived from the origin remote / CI env; MR id from <code>CI_MERGE_REQUEST_IID</code> (GitLab) or <code>BITBUCKET_PR_ID</code> (Bitbucket).
           </li>
         </ul>
       </section>

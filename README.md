@@ -169,12 +169,12 @@ def test_checkout(page, pulse_step):
 | `generate-email-report` | Lightweight email summary HTML |
 | `generate-trend` | Archive current run for trend history |
 | `pulse-mcp` | MCP server for AI agents (12 tools + 3 prompts) |
-| `pulse-gate` | CI quality gate — exits 1 on newly-broken vs baseline, flake budget (`--max-flaky`), or duration drift (`--drift-pct`); `--history-dir` (archives may sit anywhere — S3 mount, artifact dir, shared volume), `--skip-drift`, `--require-baseline`, `--baseline-ts`; refuses stale reports (exit 2) |
-| `pulse-notify` | GitHub emitters — `--step-summary` appends the brief to `$GITHUB_STEP_SUMMARY`; `--pr-comment [--pr N]` posts/updates one persistent PR comment (marker-keyed, never duplicated) |
+| `pulse-gate` | CI quality gate — exits 1 on newly-broken vs baseline, flake budget (`--max-flaky`), or duration drift (`--drift-pct`); `--history-dir` (archives may sit anywhere — artifact dir, mounted/shared volume), `--skip-drift`, `--require-baseline`, `--baseline-ts`; refuses stale reports (exit 2) |
+| `pulse-notify` | CI emitters — `--step-summary` appends the brief to `$GITHUB_STEP_SUMMARY`; `--pr-comment [--pr N] [--provider github|gitlab|bitbucket]` posts/updates one persistent PR/MR comment (marker-keyed, never duplicated; provider auto-detected from the origin remote) |
 
 All commands accept `--outputDir / -o` flag.
 
-CI runs don't keep `history/` between jobs: fetch your archives first (S3/artifact/shared volume) and point the gate at them with `pulse-gate --history-dir <dir>` (or `PULSE_HISTORY_DIR` env — MCP `pulse_get_trends` honors it too). Archives must be named `trend-<epoch>.json`, directly inside that directory; with none, gate exits 2 under `--require-baseline`, else passes without newly-broken/drift checks.
+CI runs don't keep `history/` between jobs: fetch your archives first (downloaded CI artifact / mounted shared volume) and point the gate at them with `pulse-gate --history-dir <dir>` (or `PULSE_HISTORY_DIR` env — MCP `pulse_get_trends` honors it too). Archives must be named `trend-<epoch>.json`, directly inside that directory; with none, gate exits 2 under `--require-baseline`, else passes without newly-broken/drift checks.
 
 ---
 

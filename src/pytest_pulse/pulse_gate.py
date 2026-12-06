@@ -75,17 +75,40 @@ def load_archives(history_dir: Path) -> list[int]:
 
 def main(argv: list[str] | None = None) -> None:
     global OUTPUT_DIR_ARG
-    p = argparse.ArgumentParser(prog="pulse-gate", allow_abbrev=False)
-    p.add_argument("--outputDir", "-o", dest="outputdir")
+    p = argparse.ArgumentParser(
+        prog="pulse-gate",
+        allow_abbrev=False,
+        description=(
+            "CI quality gate over playwright-pulse-report.json.\n"
+            "Exits 1 when the run breaches policy, 2 on environment errors, 0 on pass.\n"
+            "This is the complete option list. All options compose freely (e.g.\n"
+            "--history-dir + --max-flaky + --skip-drift in one call); --skip-drift and\n"
+            "--require-baseline are mutually exclusive neither with each other's sense\n"
+            "nor with anything else — skip wins inside the gate either way.\n"
+            "The report must already exist (run AFTER report generation)."
+        ),
+        epilog=(
+            "Policy checks are independent: (1) newly-broken vs baseline,\n"
+            "(2) flaky budget, (3) duration drift. Any breach -> exit 1."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p.add_argument("--outputDir", "-o", dest="outputdir",
+                   help="report directory holding playwright-pulse-report.json; default: cwd, then test-results/, pytest-report/, pulse-report/")
     p.add_argument("--history-dir", dest="history_dir", default=None,
-                   help="archive lookups read <dir>/trend-*.json directly (S3 mount, artifact dir, shared volume). Default: <outputDir>/history")
-    p.add_argument("--max-flaky", dest="max_flaky", type=int, default=0)
-    p.add_argument("--drift-pct", dest="drift_pct", type=float, default=50.0)
-    p.add_argument("--drift-runs", dest="drift_runs", type=int, default=5)
+                   help="read baseline archives <dir>/trend-*.json directly from any directory (downloaded CI artifact, mounted volume). Default: <outputDir>/history. Env: PULSE_HISTORY_DIR")
+    p.add_argument("--max-flaky", dest="max_flaky", type=int, default=0,
+                   help="flake budget: fail when flakier tests exceed N (default 0 = any flake is a breach)")
+    p.add_argument("--drift-pct", dest="drift_pct", type=float, default=50.0,
+                   help="duration drift threshold in %%: fail when a test's duration exceeds the median*P of its archived runs (default 50)")
+    p.add_argument("--drift-runs", dest="drift_runs", type=int, default=5,
+                   help="history window for the drift median, clamped 2..15 (default 5)")
     p.add_argument("--baseline-ts", dest="baseline_ts", type=int, default=None,
-                   help="pin the baseline archive by its ms-epoch filename")
-    p.add_argument("--skip-drift", dest="skip_drift", action="store_true")
-    p.add_argument("--require-baseline", dest="require_baseline", action="store_true")
+                   help="pin the baseline archive by its ms-epoch filename; default: newest archive (current run's own newest is excluded)")
+    p.add_argument("--skip-drift", dest="skip_drift", action="store_true",
+                   help="disable check 3 (duration drift) for this run")
+    p.add_argument("--require-baseline", dest="require_baseline", action="store_true",
+                   help="hard-fail (exit 2) when no baseline archive exists instead of silently skipping newly-broken/drift checks")
     args = p.parse_args(argv)
     OUTPUT_DIR_ARG = args.outputdir
 
@@ -108,7 +131,7 @@ def main(argv: list[str] | None = None) -> None:
         sys.exit(2)
 
     # History location: --history-dir / PULSE_HISTORY_DIR lets CI point the gate
-    # at archives fetched from S3/an artifact/shared volume — they need not live
+    # at archives fetched from an artifact store or mounted volume — they need not live
     # inside the report dir. Files are read directly (no copy), named trend-*.json.
     history_dir = Path(os.environ.get("PULSE_HISTORY_DIR") or args.history_dir or dir_ / "history")
     archive_ts = load_archives(history_dir)

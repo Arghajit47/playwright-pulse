@@ -1,20 +1,30 @@
-"""pulse-notify — GitHub emitters for pytest-pulse-report.
+"""pulse-notify — CI emitters for pytest-pulse-report.
 
   pulse-notify --step-summary [--outputDir <dir>]
     Append the run brief markdown to $GITHUB_STEP_SUMMARY (prints the brief
     with a notice when the env var is absent — safe locally).
 
   pulse-notify --pr-comment [--pr <n>] [--outputDir <dir>] [--marker <tag>]
-    Post the run brief as a PR comment (or update the existing comment
-    identified by the Pulse marker). Auth: GH_TOKEN/GITHUB_TOKEN env, or the
-    host's git credential helper. Repo derived from GITHUB_REPOSITORY or the
-    origin remote.
+              [--provider github|gitlab|bitbucket]
+    Post the run brief as a PR/MR comment (or update the existing comment
+    identified by the Pulse marker — one persistent comment, never duplicated).
+
+    Provider is auto-detected from the origin remote; override with --provider.
+      github     GH_TOKEN / GITHUB_TOKEN, or the host's git credential helper.
+                 Repo from GITHUB_REPOSITORY or remote (github.com[:/]owner/repo).
+      gitlab     GITLAB_TOKEN (api scope). GITLAB_API_URL overrides
+                 https://gitlab.com/api/v4. Repo from CI_PROJECT_ID or remote path.
+      bitbucket  BITBUCKET_TOKEN as "user:app-password" (Basic auth).
+                 BITBUCKET_API_URL overrides https://api.bitbucket.org/2.0.
+                 Repo from remote path (owner/repo[.git] is stripped).
 """
 
 from __future__ import annotations
 
 import json
+import base64
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -50,6 +60,7 @@ def _parse_args(argv: list[str] | None) -> dict[str, str | bool]:
         "pr": arg_value("--pr"),
         "outputdir": arg_value("--outputDir") or arg_value("-o"),
         "marker": arg_value("--marker") or MARKER_DEFAULT,
+        "provider": arg_value("--provider"),
     }
 
 
@@ -76,71 +87,196 @@ def _curl_json(url: str, method: str = "GET", headers: dict | None = None, body:
     return json.loads(out) if out.strip() else {}
 
 
-def _repo_slug() -> str:
-    env = os.environ.get("GITHUB_REPOSITORY")
-    if env:
-        return env
-    url = subprocess.run(
+PROVIDERS = ("github", "gitlab", "bitbucket")
+
+
+def _remote_url() -> str:
+    return subprocess.run(
         ["git", "config", "--get", "remote.origin.url"],
         capture_output=True, text=True, timeout=15,
     ).stdout.strip()
-    import re
-    m = re.search(r"github\.com[:/](.+?)(?:\.git)?$", url)
+
+
+def _detect_provider() -> str | None:
+    url = _remote_url()
+    if "github.com" in url:
+        return "github"
+    if "gitlab" in url:
+        return "gitlab"
+    if "bitbucket.org" in url:
+        return "bitbucket"
+    return None
+
+
+def _auth_token(provider: str) -> str | None:
+    env_names = {
+        "github": ("GH_TOKEN", "GITHUB_TOKEN"),
+        "gitlab": ("GITLAB_TOKEN",),
+        "bitbucket": ("BITBUCKET_TOKEN",),
+    }
+    for name in env_names[provider]:
+        val = os.environ.get(name)
+        if val:
+            return val
+    if provider == "github":  # git credential helper is github-only
+        cred = subprocess.run(
+            ["git", "credential", "fill"],
+            input="protocol=https\nhost=github.com\n",
+            capture_output=True, text=True, timeout=30,
+        ).stdout
+        for line in cred.splitlines():
+            if line.startswith("password="):
+                return line[len("password="):]
+    return None
+
+
+def _repo_slug(provider: str) -> str:
+    if provider == "github":
+        env = os.environ.get("GITHUB_REPOSITORY")
+        if env:
+            return env
+        m = re.search(r"github\.com[:/](.+?)(?:\.git)?$", _remote_url())
+        if not m:
+            console.print("[bold red]pulse-notify: origin remote is not a github.com repository[/bold red]")
+            sys.exit(2)
+        return m.group(1)
+    if provider == "gitlab":
+        if os.environ.get("CI_PROJECT_ID") and os.environ.get("GITLAB_API_URL"):
+            return os.environ["CI_PROJECT_ID"]
+        m = re.search(r"gitlab[^/]*/(.+?)(?:\.git)?$", _remote_url())
+        if not m:
+            console.print("[bold red]pulse-notify: could not derive a GitLab project path from the origin remote[/bold red]")
+            sys.exit(2)
+        return m.group(1)
+    m = re.search(r"bitbucket\.org[:/](.+?)(?:\.git)?$", _remote_url())
     if not m:
-        console.print("[bold red]pulse-notify: origin remote is not a github.com repository[/bold red]")
+        console.print("[bold red]pulse-notify: could not derive a Bitbucket workspace/repo from the origin remote[/bold red]")
         sys.exit(2)
     return m.group(1)
 
 
-def _auth_token() -> str | None:
-    env = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
-    if env:
-        return env
-    cred = subprocess.run(
-        ["git", "credential", "fill"],
-        input="protocol=https\nhost=github.com\n",
-        capture_output=True, text=True, timeout=30,
-    ).stdout
-    for line in cred.splitlines():
-        if line.startswith("password="):
-            return line[len("password="):]
-    return None
+def _provider_api(provider: str) -> tuple[str, dict]:
+    """(api_base, default headers) per provider."""
+    if provider == "github":
+        return (f"https://api.github.com/repos/{_repo_slug(provider)}",
+                {"X-GitHub-Api-Version": "2022-11-28"})
+    if provider == "gitlab":
+        base = os.environ.get("GITLAB_API_URL", "https://gitlab.com/api/v4")
+        return (f"{base}/projects/{_repo_slug(provider).replace('/', '%2F')}", {})
+    base = os.environ.get("BITBUCKET_API_URL", "https://api.bitbucket.org/2.0")
+    return (f"{base}/repositories/{_repo_slug(provider)}", {})
 
 
-def _pr_comment(dir_: str | None, pr: str | None, marker: str) -> None:
-    token = _auth_token()
+def _headers(provider: str, token: str) -> dict:
+    if provider == "gitlab":
+        return {"PRIVATE-TOKEN": token}
+    if provider == "bitbucket":
+        return {"Authorization": "Basic " + __import__("base64").b64encode(token.encode()).decode()}
+    return {"Authorization": f"Bearer {token}"}
+
+
+def _provider_endpoints(provider: str, api: str, pr: str) -> tuple[str, str | None]:
+    """(list_url, update_tpl or None if provider can't update)."""
+    if provider == "github":
+        return (f"{api}/issues/{pr}/comments?per_page=100",
+                f"{api}/issues/comments/{{id}}")
+    if provider == "gitlab":
+        return (f"{api}/merge_requests/{pr}/notes?per_page=100",
+                f"{api}/merge_requests/{pr}/notes/{{id}}")
+    return (f"{api}/pullrequests/{pr}/comments?pagelen=100", None)  # bitbucket update needs version; handled separately
+
+
+def _bitbucket_update(api: str, comment_id: str, body: dict, headers: dict) -> None:
+    """Bitbucket in-place comment edit requires the current version hash."""
+    cur = _curl_json(f"{api}/pullrequests/comments/{comment_id}", headers=headers)
+    body.update({"content": {"raw": body.pop("raw")}, "version": cur.get("version")})
+    _curl_json(f"{api}/pullrequests/comments/{comment_id}", method="PUT", headers=headers, body=body)
+
+
+def _pr_comment(dir_: str | None, pr: str | None, marker: str, provider: str | None) -> None:
+    provider = (provider or _detect_provider() or "github").lower()
+    if provider not in PROVIDERS:
+        console.print(f"[bold red]pulse-notify: unknown provider '{provider}' — choose from {', '.join(PROVIDERS)}[/bold red]")
+        sys.exit(2)
+    token = _auth_token(provider)
     if not token:
-        console.print("[bold red]pulse-notify: no GH_TOKEN/GITHUB_TOKEN and no stored git credential.[/bold red]")
+        console.print(f"[bold red]pulse-notify: no token for {provider} (see module docstring for env names).[/bold red]")
         sys.exit(2)
-    slug = _repo_slug()
-    if not pr:
-        ref = os.environ.get("GITHUB_REF_NAME") or ""
-        m = None
-        import re
-        m = re.search(r"#(\d+)$", ref)
-        pr = m.group(1) if m else None
-    if not pr:
-        console.print("[bold red]pulse-notify: --pr <number> required outside Actions.[/bold red]")
-        sys.exit(2)
-    api = f"https://api.github.com/repos/{slug}"
-    headers = {"Authorization": f"Bearer {token}", "X-GitHub-Api-Version": "2022-11-28"}
-    body = f"{marker}\n{_brief_text(dir_)}"
+    brief = _brief_text(dir_)
+    body = f"{marker}\n{brief}"
 
-    # Find an existing Pulse comment to update instead of spamming duplicates.
-    # Match on the marker prefix alone — author "type" is "Bot" only for CI
-    # tokens; user-credential comments have user.type "User". The marker is
-    # Pulse-specific, so it is the safer key.
-    existing_comments = _curl_json(f"{api}/issues/{pr}/comments?per_page=100", headers=headers)
-    existing = next(
-        (c for c in existing_comments if (c.get("body") or "").strip().startswith(marker)),
-        None,
-    )
-    if existing:
-        _curl_json(f"{api}/issues/comments/{existing['id']}", method="PATCH", headers=headers, body={"body": body})
-        console.print(f"[green]pulse-notify: updated PR #{pr} comment {existing['id']}[/green]")
-    else:
-        created = _curl_json(f"{api}/issues/{pr}/comments", method="POST", headers=headers, body={"body": body})
-        console.print(f"[green]pulse-notify: created PR #{pr} comment {created.get('id', '(ok)')}[/green]")
+    if provider == "github":
+        api, extra = _provider_api(provider)
+        headers = {**_headers(provider, token), **extra}
+        if not pr:
+            ref = os.environ.get("GITHUB_REF_NAME") or ""
+            m = re.search(r"#(\d+)$", ref)
+            pr = m.group(1) if m else None
+        if not pr:
+            console.print("[bold red]pulse-notify: --pr <number> required outside Actions.[/bold red]")
+            sys.exit(2)
+        list_url, update_tpl = _provider_endpoints(provider, api, pr)
+        existing = next(
+            (c for c in _curl_json(list_url, headers=headers)
+             if (c.get("body") or "").strip().startswith(marker)),
+            None,
+        )
+        if existing:
+            _curl_json(update_tpl.format(id=existing["id"]), method="PATCH", headers=headers, body={"body": body})
+            console.print(f"[green]pulse-notify: updated PR #{pr} comment {existing['id']}[/green]")
+        else:
+            created = _curl_json(f"{api}/issues/{pr}/comments", method="POST", headers=headers, body={"body": body})
+            console.print(f"[green]pulse-notify: created PR #{pr} comment {created.get('id', '(ok)')}[/green]")
+
+    elif provider == "gitlab":
+        api, extra = _provider_api(provider)
+        headers = _headers(provider, token)
+        if not pr:
+            ref = os.environ.get("CI_MERGE_REQUEST_IID") or os.environ.get("GITLAB_MR") or ""
+            pr = ref or None
+        if not pr:
+            console.print("[bold red]pulse-notify: --pr <merge-request-iid> required (or CI_MERGE_REQUEST_IID in GitLab CI).[/bold red]")
+            sys.exit(2)
+        list_url, update_tpl = _provider_endpoints(provider, api, pr)
+        notes = _curl_json(list_url, headers=headers)
+        notes = notes.get("body") if isinstance(notes, dict) else notes
+        existing = next(
+            (n for n in (notes or [])
+             if (n.get("body") or "").strip().startswith(marker)),
+            None,
+        )
+        if existing:
+            _curl_json(update_tpl.format(id=existing["id"]), method="PUT", headers=headers, body={"body": body})
+            console.print(f"[green]pulse-notify: updated MR !{pr} note {existing['id']}[/green]")
+        else:
+            created = _curl_json(f"{api}/merge_requests/{pr}/notes", method="POST", headers=headers, body={"body": body})
+            console.print(f"[green]pulse-notify: created MR !{pr} note {created.get('id', '(ok)')}[/green]")
+
+    else:  # bitbucket
+        api, extra = _provider_api(provider)
+        headers = _headers(provider, token)
+        if not pr:
+            ref = os.environ.get("BITBUCKET_PR_ID") or ""
+            pr = ref or None
+        if not pr:
+            console.print("[bold red]pulse-notify: --pr <pullrequest-id> required (or BITBUCKET_PR_ID in Pipelines).[/bold red]")
+            sys.exit(2)
+        list_url, _tpl = _provider_endpoints(provider, api, pr)
+        page = _curl_json(list_url, headers=headers)
+        comments = page.get("values", [])
+        # Bitbucket updates create new comment *versions*; editing replaces content.
+        existing = next(
+            (c for c in comments
+             if (c.get("content", {}).get("raw") or "").strip().startswith(marker)),
+            None,
+        )
+        if existing:
+            payload = {"raw": body}
+            _bitbucket_update(api, str(existing["id"]), payload, headers)
+            console.print(f"[green]pulse-notify: updated PR #{pr} comment {existing['id']}[/green]")
+        else:
+            created = _curl_json(f"{api}/pullrequests/{pr}/comments", method="POST", headers=headers, body={"content": {"raw": body}})
+            console.print(f"[green]pulse-notify: created PR #{pr} comment {created.get('id', '(ok)')}[/green]")
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -149,7 +285,7 @@ def main(argv: list[str] | None = None) -> None:
         _step_summary(a["outputdir"])
         return
     if a["pr_comment"]:
-        _pr_comment(a["outputdir"], a["pr"], str(a["marker"]))
+        _pr_comment(a["outputdir"], a["pr"], str(a["marker"]), a["provider"])
         return
     console.print("pulse-notify: pass --step-summary or --pr-comment (see module docstring).")
     sys.exit(2)

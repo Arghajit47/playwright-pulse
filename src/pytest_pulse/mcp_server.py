@@ -264,7 +264,7 @@ def _summarize_trace(actions):
 # ---------------------------------------------------------------- history / trends
 
 def _load_history_runs():
-    # CI escape hatch: archives fetched from S3/artifact/volume can sit anywhere;
+    # CI escape hatch: archives fetched from an artifact store/volume can sit anywhere;
     # PULSE_HISTORY_DIR points trends data at them instead of <outputDir>/history.
     override = os.environ.get("PULSE_HISTORY_DIR")
     hist_dir = Path(override).expanduser().resolve() if override else (OUTPUT_DIR / "history").resolve()
