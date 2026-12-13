@@ -67,8 +67,11 @@ function parseOutputDirArg() {
 }
 
 /** Programmatic override for CLI consumers of this module (briefTextForCli). */
+let resolvePromise = null; // hoisted: reportDirSetTo resets the resolution cache
 function reportDirSetTo(dir) {
   reportDir = path.resolve(dir);
+  resolvePromise = null;
+  cache = { key: "", data: null };
 }
 
 /** Printed MCP config: pass BOTH dir and report filename so a client
@@ -91,19 +94,25 @@ function printedMcpConfig(dir) {
   };
 }
 
+/** Scoped override for programmatic callers (quarantineReadiness): when set,
+ *  resolveReportDir honors IT over the ambient arg/env/config chain. */
+let dirScopeOverride = null;
+
 async function resolveReportDir() {
   // Dir and filename resolve as ONE awaited unit: callers never observe a
   // half-warmed state (dir set, filename still default) that could read the
   // wrong report file.
+  if (dirScopeOverride) return path.resolve(dirScopeOverride);
   if (resolvePromise) return resolvePromise;
   resolvePromise = (async () => {
-    const fromArg = parseOutputDirArg();
-    const fromEnv = process.env.PULSE_REPORT_DIR;
-    if (fromArg || fromEnv) {
+    const fromArg = dirScopeOverride ? null : parseOutputDirArg();
+    const fromEnv = dirScopeOverride ? null : process.env.PULSE_REPORT_DIR;
+    const scopeDir = dirScopeOverride;
+    if (fromArg || fromEnv || scopeDir) {
       // Explicit dir from CLI flag or env: keep the configured report filename
       // (when the config reader knows it) so an explicit --outputDir does not
       // lose a custom outputFile from playwright.config.* .
-      reportDir = path.resolve(fromArg || fromEnv);
+      reportDir = path.resolve(scopeDir || fromArg || fromEnv);
       await resolveReportFile();
     } else {
       const config = await getReporterConfig(null);
@@ -114,8 +123,6 @@ async function resolveReportDir() {
   })();
   return resolvePromise;
 }
-
-let resolvePromise = null;
 
 async function resolveReportFile() {
   try {
@@ -1122,7 +1129,9 @@ async function toolPredict(args) {
     },
     breach,
     verdict: breach
-      ? `Pass rate degrading at ${Math.round(Math.abs(slope) * 100) / 100} pts/run — floor ${breach.floor}% likely breached in ~${breach.runsToFloor} run(s) at current pace.`
+      ? breach.runsToFloor <= 3
+        ? `Pass rate degrading at ${Math.round(Math.abs(slope) * 100) / 100} pts/run — floor ${breach.floor}% breached in ~${breach.runsToFloor} run(s) at current pace.`
+        : `Pass rate degrading at ${Math.round(Math.abs(slope) * 100) / 100} pts/run — projecting floor ${breach.floor}% in ~${breach.runsToFloor} run(s); far outside this ${perRun.length}-run window.`
       : slope > 1e-6
         ? "Pass rate improving — no projected breach."
         : slope < -1e-6
@@ -1584,17 +1593,41 @@ export async function briefTextForCli(dirOverride) {
  * Uses loadHistoryRuns (same merged-execution logic the trends tool trusts).
  */
 export async function quarantineReadiness(dirOverride, { minRuns = 2, window = 10 } = {}) {
-  const { dir, report } = await readReport();
-  if (dirOverride) reportDirSetTo(dirOverride);
+  // readReport() resolves and CAPTURES the process-configured dir as a side
+  // effect. Apply the explicit override FIRST so loadHistoryRuns reads the
+  // override directory, not the ambient one.
+  // An explicit dirOverride wins over the ambient env/config resolution —
+  // resolveReportDir would otherwise re-assign from PULSE_REPORT_DIR. Save the
+  // ambient dir, run against the override, restore afterwards.
+  // Scoped override beats the ambient env/config chain for the duration of
+  // this call (report path + history dir both resolve under it).
+  let dir, report;
+  if (dirOverride) {
+    dirScopeOverride = dirOverride;
+    try {
+      ({ dir, report } = await readReport());
+    } finally {
+      dirScopeOverride = null;
+      resolvePromise = null;
+      cache = { key: "", data: null };
+    }
+  } else {
+    ({ dir, report } = await readReport());
+  }
   const perRun = await loadHistoryRuns(dir, window);
   // oldest → newest; trailing streak per identity:
   const streak = new Map(); // identity -> { badStreak, lastGood: ts|null, sampleName }
   for (const r of perRun) {
     for (const [key, raw] of r.statusByName) {
-      const status = effectiveStatus(raw);
+      // Quarantine-specific classification: a recovered flake (outcome flaky,
+      // final_status passed) is NOT a green run — it burned an attempt. Check
+      // the flaky outcome before the last-run-wins final status. A skipped
+      const isFlakyAttempt = raw?.outcome === "flaky" || raw?.status === "flaky";
+      const status = isFlakyAttempt ? "flaky" : effectiveStatus(raw);
       const rec = streak.get(key) || { badStreak: 0, lastGood: null, sampleName: key.split(/\s+\[/)[0] };
       if (status === "failed" || status === "flaky") rec.badStreak++;
       else if (status === "passed") { rec.badStreak = 0; rec.lastGood = r.timestamp; }
+      else if (status === "skipped") rec.badStreak = 0; // skipped = streak break
       streak.set(key, rec);
     }
   }
