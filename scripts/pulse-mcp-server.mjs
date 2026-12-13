@@ -1577,6 +1577,47 @@ export async function briefTextForCli(dirOverride) {
   return brief.text;
 }
 
+/**
+ * Quarantine readiness: for every test identity, compute the CURRENT trailing
+ * streak of bad outcomes (failed|flaky) across the archived window. A streak
+ * >= minRuns is a quarantine candidate — the flake is not a one-off.
+ * Uses loadHistoryRuns (same merged-execution logic the trends tool trusts).
+ */
+export async function quarantineReadiness(dirOverride, { minRuns = 2, window = 10 } = {}) {
+  const { dir, report } = await readReport();
+  if (dirOverride) reportDirSetTo(dirOverride);
+  const perRun = await loadHistoryRuns(dir, window);
+  // oldest → newest; trailing streak per identity:
+  const streak = new Map(); // identity -> { badStreak, lastGood: ts|null, sampleName }
+  for (const r of perRun) {
+    for (const [key, raw] of r.statusByName) {
+      const status = effectiveStatus(raw);
+      const rec = streak.get(key) || { badStreak: 0, lastGood: null, sampleName: key.split(/\s+\[/)[0] };
+      if (status === "failed" || status === "flaky") rec.badStreak++;
+      else if (status === "passed") { rec.badStreak = 0; rec.lastGood = r.timestamp; }
+      streak.set(key, rec);
+    }
+  }
+  const candidates = [...streak.entries()]
+    .filter(([, rec]) => rec.badStreak >= minRuns)
+    .map(([key, rec]) => ({
+      identity: key,
+      name: rec.sampleName,
+      consecutiveBadRuns: rec.badStreak,
+      lastPassed: rec.lastGood,
+    }))
+    .sort((a, b) => b.consecutiveBadRuns - a.consecutiveBadRuns);
+  return {
+    windowRuns: perRun.length,
+    minRuns,
+    candidates,
+    count: candidates.length,
+    hint: candidates.length
+      ? `These test(s) misbehaved in ${minRuns}+ consecutive archived runs — candidates for test.fixme quarantine while triaging.`
+      : "No identity crossed the quarantine threshold in this window.",
+  };
+}
+
 // ============================================================
 // Tool registry (name, description, inputSchema, handler)
 // ============================================================

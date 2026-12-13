@@ -15,7 +15,7 @@
 import * as fs from "fs/promises";
 import path from "path";
 import { execFileSync } from "child_process";
-import { briefTextForCli } from "./pulse-mcp-server.mjs";
+import { briefTextForCli, quarantineReadiness } from "./pulse-mcp-server.mjs";
 
 let chalk = null;
 try {
@@ -90,6 +90,57 @@ function authToken() {
   });
   const pass = cred.split("\n").find((l) => l.startsWith("password="));
   return pass ? pass.slice("password=".length) : null;
+}
+
+// ---- quarantine emitter --------------------------------------------
+// Tests misbehaving N consecutive runs get a ready-to-apply test.fixme block.
+// Advisory comment by default; --fail-on-quarantine for CI-post flows.
+async function doQuarantine(dir) {
+  const minRuns = (() => {
+    const raw = argValue("--quarantine-min-runs") ?? process.env.PULSE_QUARANTINE_MIN_RUNS ?? 2;
+    const n = parseInt(raw, 10);
+    if (!Number.isFinite(n) || n < 1) {
+      console.error(chalk.red("pulse-notify: --quarantine-min-runs needs a positive integer"));
+      process.exit(2);
+    }
+    return n;
+  })();
+  const q = await quarantineReadiness(dir, { minRuns });
+  if (q.count === 0) {
+    console.log(chalk.green("pulse-notify: no quarantine candidates — no test crossed the consecutive-bad threshold"));
+    return 0;
+  }
+  const lines = [
+    "# 🔒 Quarantine candidates",
+    "",
+    `${q.count} test(s) misbehaved in ${q.minRuns}+ consecutive runs (window: ${q.windowRuns}). Flake is not a one-off — quarantine while triaging:`,
+    "",
+    "```js",
+    "// playwright.config.ts (or a fixtures file):",
+    "import { test } from \"@playwright/test\";",
+    "",
+    "export const isQuarantined = new Set([",
+    ...q.candidates.map((c) => `  ${JSON.stringify(c.identity)}, // ${c.consecutiveBadRuns} consecutive bad runs; last passed: ${c.lastPassed ?? "never in window"}`),
+    "]);",
+    "",
+    "test.beforeEach(({ }, testInfo) => {",
+    "  test.skip(isQuarantined.has(testInfo.titlePath.join(\" > \")), \"Quarantined: recurring flake — see Pulse brief\");",
+    "});",
+    "```",
+    "",
+    "Reproduce the worst offender first:",
+    "```bash",
+    `npx playwright test --grep ${JSON.stringify(q.candidates[0].name)}`,
+    "```",
+    "",
+    "_Remove entries as they pass 3+ consecutive runs — pulse_get_trends shows the streak decay._",
+  ];
+  console.log(lines.join("\n"));
+  if (has("--fail-on-quarantine")) {
+    console.error(chalk.yellow(`pulse-notify: ${q.count} quarantine candidate(s) — exiting 1 (--fail-on-quarantine)`));
+    process.exit(1);
+  }
+  return 0;
 }
 
 // ---- generic webhook emitter --------------------------------------------
@@ -233,6 +284,7 @@ async function main() {
   ) {
     return doWebhook(dir);
   }
+  if (has("--quarantine")) return doQuarantine(dir);
   console.error("pulse-notify: pass --step-summary, --pr-comment, or --webhook-url (see script header).");
   process.exit(2);
 }
