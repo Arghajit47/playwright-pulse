@@ -6,30 +6,30 @@ Status legend: `[ ] idea` — `[~] sketched` — `[x] shipped`.
 ## Top five (compound with each other)
 
 - [x] **Streamable-HTTP MCP transport** — `pulse-mcp --http --port 7860` (51ae601): POST JSON-RPC single/batch, GET SSE keep-alive, DELETE session close, Mcp-Session-Id + TTL sweep, zero deps. Stdio stays default — existing clients unaffected.
-- [ ] **Owner routing (CODEOWNERS → notify)** — parse `.github/CODEOWNERS`, emit per-owner failure sections in PR comments/step summaries ("@team-a: 3 broken, @team-b: 1"). Failure groups get names. Optional gate flag `--ack-owners` requires an owning-team check before pass.
-- [ ] **Quarantine automation** — when a test breaches its flake budget N consecutive runs, notify posts a one-click quarantine comment; accepting applies `@playwright/test` `test.fixme(...)`-style annotation via a generated patch snippet. Closes the loop `playbookHint` only suggests.
+- [x] **Owner routing (CODEOWNERS → notify)** — shipped 92f49ef: brief 'Failure owners' section w/ per-owner counts; last-match-wins parser; verified — parse `.github/CODEOWNERS`, emit per-owner failure sections in PR comments/step summaries ("@team-a: 3 broken, @team-b: 1"). Failure groups get names. Optional gate flag `--ack-owners` requires an owning-team check before pass.
+- [x] **Quarantine automation** — shipped 09e50b0: `pulse-notify --quarantine` emits isQuarantined Set + skip hook + reproduce grep; streak>=minRuns; live-verified (streak 5 → candidate) — when a test breaches its flake budget N consecutive runs, notify posts a one-click quarantine comment; accepting applies `@playwright/test` `test.fixme(...)`-style annotation via a generated patch snippet. Closes the loop `playbookHint` only suggests.
 - [x] **Per-branch baselines** — `pulse-gate --baseline-branch main` (4148613): reporter stamps run.branch, generate-trend tags archives (--branch/env), gate filters the baseline pool (filter note: N/M archives match). Verified on branch-tagged fixture.
 - [x] **CI cost quantification** — `--ci-cost` / `PULSE_CI_COST_PER_MIN` (4148613): advisory burn line from retryWastedMs / retryHistory failures / legacy retries. Never blocks; bad operand exit 2.
 
 ## MCP surface
 
-- [~] **Resources + subscriptions** — `resources/list` returns `[]` today; expose `pulse://report/current`, `pulse://trends/<window>`, `pulse://trace/<testId>`; subscribe agents to `pulse://runs/latest` push on archive.
-- [ ] **`pulse_get_trends --group-by tag/metadata`** — trends sliced by Playwright project, browser, or custom `pulse_description`.
+- [x] **Resources + subscriptions** — trace resources + runs/latest SSE push verified (archive → resourceUpdated 700f4ab) — `resources/list` returns `[]` today; expose `pulse://report/current`, `pulse://trends/<window>`, `pulse://trace/<testId>`; subscribe agents to `pulse://runs/latest` push on archive.
+- [x] **`pulse_get_trends --group-by project|browser`** — 1f462e7, worst-first slices w/ pass rate — trends sliced by Playwright project, browser, or custom `pulse_description`.
 - [x] **`pulse_predict`** — least-squares pass-rate fit, breach-in-N-runs when floor given (0421e14). Honest verdicts: improving/degrading/flat; no projection from flat data (caught live: degrading slope −2.86 was mislabeled 'flat' in v1).
-- [ ] **`pulse_brief --format md|html|slack`** — same brief, ready-to-paste renderings.
+- [x] **`pulse_brief --format md|slack|html`** — 700f4ab, one formatter, three skins — same brief, ready-to-paste renderings.
 
 ## Gate & CI
 
 - [x] **Policy-as-file** — `pulse-gate --config pulse.config.json` (4148613): auto-discovered or explicit; flags override file; precedence note printed; explicit-but-broken file exit 2.
-- [ ] **GitHub check runs + annotations** — red squiggles on PR files tab instead of log-only verdicts (needs an app-token path; current PAT flow stays).
-- [ ] **Duration drift** — `--max-runtime-pct`: pass-rate drift exists, runtime drift doesn't. Data already in archives.
+- [~] **GitHub check runs + annotations** — annotations half shipped (92f49ef→wave-11): `--annotations` emits ::error workflow commands; full check-runs still wants an app-token path — red squiggles on PR files tab instead of log-only verdicts (needs an app-token path; current PAT flow stays).
+- [x] **Duration drift** — `--max-runtime-pct` (92f49ef): vs 20-run mean, advisory below budget / blocking above; verified +2% pass@5% block@1%: pass-rate drift exists, runtime drift doesn't. Data already in archives.
 - [x] **Generic webhook emitter** — notify `--webhook-url --webhook-template json|slack|discord|teams` (998a49d): hardened curl path, URL never echoed in failures, env path PULSE_WEBHOOK_URL, four error paths verified live.
 
 ## Trends & analytics
 
-- [ ] **Anomaly detection** — z-score on pass-rate and flake-rate sequences; "3σ below 30-run baseline" verdicts. No ML deps.
-- [ ] **Export** — trends chart → PNG/CSV for standups.
-- [ ] **History compaction** — `generate-trend --prune 90d [--gzip]`: archives currently grow forever.
+- [x] **Anomaly detection** — z-score failure-share (1f462e7): |z|≥2 watch, ≥3 alert, direction-aware messages; verified z=2 on fixture — z-score on pass-rate and flake-rate sequences; "3σ below 30-run baseline" verdicts. No ML deps.
+- [x] **Export** — CSV/JSON (`--export`) shipped 75921ed; PNG deliberately skipped (zero-dep constraint) — needs a renderer dep if wanted
+- [x] **History compaction** — `--prune 90d` shipped 75921ed (gzip variant dropped for KISS; --prune takes precedence over keeps-15): archives currently grow forever.
 - [ ] **Multi-repo aggregate view** — dashboard renders one report dir today; federation for org-wide view.
 
 ## Parity track (cheap, immediate)

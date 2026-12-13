@@ -92,6 +92,35 @@ function authToken() {
   return pass ? pass.slice("password=".length) : null;
 }
 
+// ---- GitHub annotations emitter -------------------------------------
+// Emits ::error workflow commands (file,line::message) — GitHub renders them
+// as file annotations on the PR/commit without any app-token plumbing.
+async function doAnnotations(dir) {
+  // read the report directly — annotations need file+name, nothing else
+  const reportPath = path.join(
+    dir || process.env.PULSE_REPORT_DIR || "pulse-report",
+    "playwright-pulse-report.json"
+  );
+  let data;
+  try {
+    data = JSON.parse(await fs.readFile(reportPath, "utf-8"));
+  } catch (e) {
+    console.error(chalk.red(`pulse-notify: cannot read report at ${reportPath}: ${e.message}`));
+    process.exit(2);
+  }
+  const bad = (data.results || []).filter((t) => {
+    const st = t.final_status || t.status;
+    return st === "failed" || st === "flaky";
+  });
+  for (const t of bad) {
+    const file = t.spec_file || "unknown.spec.js";
+    const msg = `${(t.final_status || t.status).toUpperCase()}: ${t.name.replace(/[\n\r]/g, " ").slice(0, 180)}${t.message ? " — " + String(t.message).split("\n")[0].slice(0, 160) : ""}`;
+    // ::error emits on stdout; GitHub Actions picks them up
+    console.log(`::error file=${file},line=1,title=Pulse ${t.final_status || t.status}::${msg}`);
+  }
+  if (bad.length === 0) console.log(chalk.green("pulse-notify: no failed/flaky tests — no annotations to emit"));
+}
+
 // ---- quarantine emitter --------------------------------------------
 // Tests misbehaving N consecutive runs get a ready-to-apply test.fixme block.
 // Advisory comment by default; --fail-on-quarantine for CI-post flows.
@@ -285,6 +314,7 @@ async function main() {
     return doWebhook(dir);
   }
   if (has("--quarantine")) return doQuarantine(dir);
+  if (has("--annotations")) return doAnnotations(dir);
   console.error("pulse-notify: pass --step-summary, --pr-comment, or --webhook-url (see script header).");
   process.exit(2);
 }
