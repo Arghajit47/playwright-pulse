@@ -92,6 +92,22 @@ async function archiveCurrentRunData() {
     const newHistoryFileName = `${HISTORY_FILE_PREFIX}${runTimestampMs}.json`;
     const newHistoryFilePath = path.join(historyDir, newHistoryFileName);
 
+    // Branch tag for per-branch baselines: explicit --branch wins, then the
+    // report's own run.branch, then CI environment detection. Stored on the
+    // ARCHIVE's run object (the reader side filters on it).
+    // (indexOf == -1 must NOT resolve to argv[0] — guard with argValue-style lookup.)
+    const branchFlagIdx = process.argv.indexOf("--branch");
+    const archiveBranch =
+      (branchFlagIdx >= 0 ? process.argv[branchFlagIdx + 1] : undefined) ||
+      currentReportData?.run?.branch ||
+      process.env.PULSE_BRANCH ||
+      process.env.GITHUB_HEAD_REF ||
+      process.env.GIT_BRANCH ||
+      "";
+    if (archiveBranch && currentReportData?.run) {
+      currentReportData.run.branch = archiveBranch;
+    }
+
     // 4. Write the current run's data to the new history file
     // console.log(chalk.blue(`Saving current run data to: ${newHistoryFilePath}`));
     await fs.writeFile(

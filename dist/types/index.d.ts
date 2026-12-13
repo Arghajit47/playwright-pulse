@@ -72,6 +72,8 @@ export interface TestRun {
     flaky?: number;
     duration: number;
     environment?: EnvDetails | EnvDetails[];
+    /** Git branch the run executed on (PULSE_BRANCH > GITHUB_HEAD_REF > GIT_BRANCH). Optional for per-branch baselines. */
+    branch?: string;
 }
 export interface TrendDataPoint {
     date: string;

@@ -16,6 +16,7 @@
  * Exit codes: 0 = pass, 1 = policy breach (reasons printed), 2 = environment error.
  */
 import * as fs from "fs/promises";
+import * as fsSync from "fs";
 import path from "path";
 import { getReporterConfig } from "./config-reader.mjs";
 
@@ -39,9 +40,45 @@ try {
 }
 
 const args = process.argv.slice(2);
+
+// ---- policy-as-file: defaults < pulse.config.json < flags ----
+// File keeps the team’s policy in-repo; flags remain the per-run override. The
+// gate tells you which layer each value came from (note line), so debugging a
+// blocked run never involves guessing precedence.
+function readPolicyFile() {
+  const flagIdx = args.indexOf("--config");
+  const explicit = flagIdx >= 0 ? args[flagIdx + 1] : null;
+  const candidates = [
+    explicit,
+    path.resolve(process.cwd(), "pulse.config.json"),
+  ].filter(Boolean);
+  for (const c of candidates) {
+    try {
+      const raw = JSON.parse(fsSync.readFileSync(c, "utf-8"));
+      if (typeof raw !== "object" || raw == null || Array.isArray(raw)) throw new Error("not an object");
+      return { file: c, policy: raw };
+    } catch (e) {
+      // An EXPLICIT --config that fails to load is a hard error: the operator
+      // asked for this file by name. Auto-discovered files fail soft.
+      if (explicit && c === explicit) {
+        console.error(`pulse-gate: --config ${explicit} cannot be loaded — ${e.message}`);
+        process.exit(2);
+      }
+    }
+  }
+  return { file: null, policy: {} };
+}
+const { file: POLICY_FILE, policy: POLICY } = readPolicyFile();
 function argValue(flag) {
   const i = args.indexOf(flag);
-  return i >= 0 ? args[i + 1] : undefined;
+  if (i >= 0) return args[i + 1];
+  const key = flag.replace(/^--/, "").replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+  return POLICY[key] !== undefined ? String(POLICY[key]) : undefined;
+}
+function hasFlag(flag) {
+  if (args.includes(flag)) return true;
+  const key = flag.replace(/^--/, "").replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+  return POLICY[key] === true;
 }
 function argIndex(flag) {
   return args.indexOf(flag);
@@ -49,6 +86,12 @@ function argIndex(flag) {
 // Numeric-operand validation: an ABSENT flag keeps its default; a PRESENT flag
 // with a missing/invalid operand is a misconfiguration (exit 2), never a
 // silent fallback — NaN would otherwise disable the check it feeds.
+// Policy-layer defaults: the num* resolvers take (flag, fallback) where
+// `fallback` comes pre-resolved by callers as `policyValue(flag) ?? hardcoded`.
+function policyValue(flag) {
+  const key = flag.replace(/^--/, "").replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+  return POLICY[key];
+}
 function numInt(flag, fallback) {
   const i = argIndex(flag);
   if (i < 0) return fallback;
@@ -65,13 +108,19 @@ function numFloat(flag, fallback) {
   const n = parseFloat(raw);
   return Number.isFinite(n) ? n : NaN;
 }
-const MAX_FLAKY = numInt("--max-flaky", 0);
-const DRIFT_PCT = numFloat("--drift-pct", 50);
+const MAX_FLAKY = numInt("--max-flaky", policyValue("--max-flaky") ?? 0);
+const DRIFT_PCT = numFloat("--drift-pct", policyValue("--drift-pct") ?? 50);
 // Keep the raw request for reporting; clamp only what the checks actually use.
-const DRIFT_RUNS_RAW = numInt("--drift-runs", 5);
+const DRIFT_RUNS_RAW = numInt("--drift-runs", policyValue("--drift-runs") ?? 5);
 const DRIFT_RUNS = Number.isFinite(DRIFT_RUNS_RAW) ? Math.min(Math.max(DRIFT_RUNS_RAW, 2), 15) : NaN;
 const BASELINE_TS = argValue("--baseline-ts");
-const SKIP_DRIFT = args.includes("--skip-drift");
+const BASELINE_BRANCH = argValue("--baseline-branch");
+// CI cost quantification: retries burn money. rate = $ per CI minute (env or flag);
+// burn = total retry-wasted time across the run x rate. Absent rate = feature off.
+const CI_COST_RAW = argValue("--ci-cost") ?? process.env.PULSE_CI_COST_PER_MIN;
+const CI_COST = CI_COST_RAW != null && CI_COST_RAW !== "" ? Number(CI_COST_RAW) : null;
+const CI_COST_KNOWN = CI_COST != null && Number.isFinite(CI_COST) && CI_COST > 0;
+const SKIP_DRIFT = hasFlag("--skip-drift");
 
 // Fail fast on malformed configuration — before any report is read.
 {
@@ -79,6 +128,7 @@ const SKIP_DRIFT = args.includes("--skip-drift");
   if (Number.isNaN(MAX_FLAKY)) bad.push("--max-flaky expects an integer");
   if (Number.isNaN(DRIFT_PCT)) bad.push("--drift-pct expects a number");
   if (Number.isNaN(DRIFT_RUNS_RAW)) bad.push("--drift-runs expects an integer (2–15)");
+  if (CI_COST_RAW != null && !CI_COST_KNOWN) bad.push("--ci-cost / PULSE_CI_COST_PER_MIN expects a positive number (USD per CI minute)");
   if (bad.length > 0) {
     console.error(chalk.red(`pulse-gate: ${bad.join("; ")}`));
     process.exit(2);
@@ -154,7 +204,7 @@ async function main() {
   // from an earlier invocation. If the report predates the newest archive the
   // answer it would give is about the wrong run — refuse rather than misjudge.
   const reportMtime = (await fs.stat(reportPath)).mtimeMs;
-  const REQUIRE_BASELINE = args.includes("--require-baseline");
+  const REQUIRE_BASELINE = hasFlag("--require-baseline");
   let maxAgeNote = null;
   // History location: --history-dir / PULSE_HISTORY_DIR lets CI point the gate at
   // archives fetched from an artifact store or mounted volume — they need not live
@@ -179,6 +229,10 @@ async function main() {
 
   const breaches = [];
   const notes = [];
+  if (POLICY_FILE) {
+    const n = Object.keys(POLICY).length;
+    notes.push(`policy from ${POLICY_FILE} (${n} key${n === 1 ? "" : "s"}) — CLI flags override file values`);
+  }
 
   // ---- history ----
   let history = [];
@@ -202,10 +256,27 @@ async function main() {
       process.exit(2);
     }
   } else if (history.length > 0) {
-    const pool = currentTs ? history.filter((ts) => ts !== currentTs) : history;
-    // An empty pool means history contains only this run's own archive —
-    // comparing the run with itself is meaningless. Leave baseline null so the
-    // no-baseline path (note / --require-baseline exit 2) handles it.
+    let pool = currentTs ? history.filter((ts) => ts !== currentTs) : history;
+    // Per-branch baselines: restrict the pool to archives tagged with the
+    // requested branch (--baseline-branch). Archives without a branch tag
+    // (legacy) are excluded when filtering — a pool that ends up empty is a
+    // real "no baseline for branch", not a silent fallback to cross-branch.
+    if (BASELINE_BRANCH) {
+      const branchPool = [];
+      for (const ts of pool) {
+        try {
+          const a = JSON.parse(await fs.readFile(path.join(historyDir, `${HISTORY_FILE_PREFIX}${ts}.json`), "utf-8"));
+          if (a?.run?.branch === BASELINE_BRANCH) branchPool.push(ts);
+        } catch { /* skip unreadable archive */ }
+      }
+      if (branchPool.length !== pool.length) {
+        notes.push(`branch filter --baseline-branch ${BASELINE_BRANCH}: ${branchPool.length}/${pool.length} archive(s) match`);
+      }
+      pool = branchPool;
+    }
+    // An empty pool means history contains only this run's own archive (or no
+    // branch match) — comparing the run with itself is meaningless. Leave
+    // baseline null so the no-baseline path (note / exit 2) handles it.
     if (pool.length > 0) {
       baseline = JSON.parse(await fs.readFile(path.join(historyDir, `${HISTORY_FILE_PREFIX}${pool[pool.length - 1]}.json`), "utf-8"));
     }
@@ -288,6 +359,49 @@ async function main() {
     notes.push("drift check disabled (--skip-drift)");
   } else {
     notes.push("no archives — drift check skipped");
+  }
+
+  // ---- CI cost from retries (advisory, never blocks) ----
+  if (CI_COST_KNOWN) {
+    let wastedMs = 0;
+    let wastedTests = 0;
+    for (const t of results) {
+      // Prefer the reporter-calculated retry waste when present (0.3.5+ reports);
+      // fall back to retryHistory entries (failed attempts before the deciding
+      // one), then legacy retries[] arrays.
+      if (typeof t.retryWastedMs === "number" && t.retryWastedMs > 0) {
+        wastedMs += t.retryWastedMs;
+        wastedTests++;
+        continue;
+      }
+      let attempts = [];
+      if (Array.isArray(t.retryHistory)) {
+        // retryHistory = every attempt INCLUDING the deciding one. The waste is
+        // any attempt whose outcome != the deciding outcome: failed attempts
+        // before a flaky pass, and re-runs after the first failure.
+        attempts = t.retryHistory.filter((r) => {
+          const st = r.outcome || r.status || "";
+          return st === "failed" || st === "flaky";
+        });
+      } else if (Array.isArray(t.retries)) {
+        attempts = t.retries;
+      }
+      if (attempts.length > 0) {
+        // Flaky = passed on retry: previous failed attempts burned time.
+        // Permanently-failed tests: attempts after the first are the waste.
+        const isFlaky = (t.final_status || t.status) === "flaky";
+        const wasteAttempts = isFlaky ? attempts : attempts.slice(1);
+        const w = wasteAttempts.reduce((acc, r) => acc + (r.duration || 0), 0);
+        if (w > 0) {
+          wastedMs += w;
+          wastedTests++;
+        }
+      }
+    }
+    if (wastedMs > 0) {
+      const usd = (wastedMs / 60000) * CI_COST;
+      notes.push(`CI burn from retries: ${wastedTests} test(s), ${(wastedMs / 1000).toFixed(1)}s wasted \u2192 ~$${usd.toFixed(2)} at $${CI_COST}/min \u2014 every flake you fix pays this back`);
+    }
   }
 
   // ---- verdict ----
