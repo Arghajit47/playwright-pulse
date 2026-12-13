@@ -993,10 +993,69 @@ async function toolGetTrends(args) {
     netStatusChange: (last?.failed ?? 0) - (first?.failed ?? 0), // negative = improved
   } : null;
 
+  // Anomaly: z-score of the latest run's failure share (failed+flaky)/total
+  // vs the window (n-1 prior runs). |z| >= 2 flags, >= 3 warns loudly. No deps.
+  let anomaly = null;
+  if (perRun.length >= 5 && totalOutcomeObs > 0) {
+    const shares = perRun.slice(0, -1)
+      .map((r) => (r.totalTests ? (r.failed + r.flaky) / r.totalTests : null))
+      .filter((v) => v != null);
+    const cur = perRun[perRun.length - 1];
+    const curShare = cur.totalTests ? (cur.failed + cur.flaky) / cur.totalTests : null;
+    if (shares.length >= 4 && curShare != null) {
+      const mean = shares.reduce((a, v) => a + v, 0) / shares.length;
+      const sd = Math.sqrt(shares.reduce((a, v) => a + (v - mean) ** 2, 0) / shares.length);
+      if (sd > 1e-9) {
+        const z = (curShare - mean) / sd;
+        if (Math.abs(z) >= 2) {
+          anomaly = {
+            zScore: Math.round(z * 100) / 100,
+            currentFailureShare: Math.round(curShare * 1000) / 10 + "%",
+            windowMean: Math.round(mean * 1000) / 10 + "%",
+            severity: Math.abs(z) >= 3 ? "alert" : "watch",
+            message:
+              z > 0
+                ? `Latest run's failure share is ${Math.round(Math.abs(z) * 100) / 100}σ ABOVE the ${shares.length}-run window — investigate before it normalizes.`
+                : `Latest run's failure share is ${Math.round(Math.abs(z) * 100) / 100}σ BELOW the window — verify the fix, don't celebrate noise.`,
+          };
+        }
+      }
+    }
+  }
+
+  // Group-by: slice current-run identities by playwright project (suiteName)
+  // or browser tag. Reads the live report rows, not archives.
+  let groups = null;
+  if (args?.groupBy === "project" || args?.groupBy === "browser") {
+    const m = new Map();
+    for (const t of report?.results || []) {
+      const key = args.groupBy === "browser"
+        ? (String(t.browser || "unknown").split(/\s+/)[0] || "unknown")
+        : (t.suiteName || "default");
+      if (!m.has(key)) m.set(key, { total: 0, passed: 0, failed: 0, flaky: 0, skipped: 0 });
+      const g = m.get(key);
+      g.total++;
+      const st = effectiveStatus(t);
+      if (st === "failed") g.failed++;
+      else if (st === "flaky") g.flaky++;
+      else if (st === "skipped") g.skipped++;
+      else g.passed++;
+    }
+    groups = [...m.entries()]
+      .map(([name, g]) => ({
+        group: name,
+        ...g,
+        passRatePercent: g.total ? Math.round(((g.passed + g.flaky) / g.total) * 1000) / 10 : null,
+      }))
+      .sort((a, b) => b.failed - a.failed || b.flaky - a.flaky);
+  }
+
   return {
     historyRuns: perRun.length,
     runs: runSummaries,
     stabilityScore,
+    anomaly,
+    groups,
     flakyTests: flakyTests.slice(0, 20),
     failureLedger: ledger,
     newlyBrokenInLatestRun: newlyBroken.slice(0, 20),
@@ -1603,11 +1662,12 @@ const TOOLS = [
   {
     name: "pulse_get_trends",
     description:
-      "Analyze historical runs (from the report's history/ directory): pass-rate trend over the last N runs, consistently flaky tests, and tests newly broken in the latest run vs the previous one.",
+      "Analyze historical runs (from the report's history/ directory): pass-rate trend over the last N runs, consistently flaky tests, tests newly broken in the latest run vs the previous one, plus failure-share anomaly detection (z-score) and optional group-by (project/browser) slicing of the current run.",
     inputSchema: {
       type: "object",
       properties: {
         runs: { type: "number", description: "How many recent runs to analyze (default 10, cap 15)" },
+        groupBy: { type: "string", enum: ["project", "browser"], description: "Slice the current run by playwright project (suiteName) or browser" },
       },
       additionalProperties: false,
     },
