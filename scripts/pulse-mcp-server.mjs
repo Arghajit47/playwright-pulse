@@ -1008,6 +1008,72 @@ async function toolGetTrends(args) {
 // Phase 2 tools: deep-dive, comparison, performance, brief
 // ============================================================
 
+// Naive gate-breach extrapolation over the archived window: fit pass-rate
+// trend with a simple least-squares line, project forward, and report how
+// many runs until a policy floor is hit. Pure math on existing archives —
+// no ML, no new data, and only a degrading/improving/flat verdict (never
+// invents a crash from flat data).
+async function toolPredict(args) {
+  const { dir } = await readReport();
+  const runs = Math.min(Math.max(parseInt(args?.runs, 10) || 10, 3), 15);
+  const floorRaw = Number(args?.passRateFloor);
+  const floor = Number.isFinite(floorRaw) && floorRaw > 0 && floorRaw < 100 ? floorRaw : null;
+
+  const history = (await loadHistoryRuns(dir, runs)).map((r) => ({
+    total: r.totalTests,
+    passed: (r.passed || 0) + (r.flaky || 0), // flaky eventually passes — count toward rate
+    ts: r.timestamp,
+  }));
+  if (history.length < 3) {
+    return {
+      error: "Need at least 3 archived runs to extrapolate.",
+      historyRuns: history.length,
+      hint: "Run generate-trend after a few more runs, then retry.",
+    };
+  }
+  const pts = history
+    .map((r, i) => ({ x: i, y: r.total ? (r.passed / r.total) * 100 : null }))
+    .filter((p) => p.y != null);
+  if (pts.length < 3) {
+    return { error: "Archives contain incomplete data — cannot extrapolate." };
+  }
+  const n = pts.length;
+  const mx = pts.reduce((a, p) => a + p.x, 0) / n;
+  const my = pts.reduce((a, p) => a + p.y, 0) / n;
+  let num = 0, den = 0;
+  for (const p of pts) { num += (p.x - mx) * (p.y - my); den += (p.x - mx) ** 2; }
+  const slope = den ? num / den : 0; // percent points per run
+  const current = pts[n - 1].y;
+  let breach = null;
+  if (slope < -1e-6 && floor != null && floor < current) {
+    const runsTo = Math.ceil((current - floor) / -slope);
+    if (Number.isFinite(runsTo) && runsTo > 0 && runsTo <= 30) {
+      breach = { floor, runsToFloor: runsTo };
+    }
+  }
+  return {
+    historyRuns: n,
+    windowTimestamps: history.map((h) => h.ts),
+    currentPassRatePercent: Math.round(current * 10) / 10,
+    passRateTrend: {
+      slopePerRun: Math.round(slope * 1000) / 1000,
+      direction: slope > 1e-6 ? "improving" : slope < -1e-6 ? "degrading" : "flat",
+    },
+    breach,
+    verdict: breach
+      ? `Pass rate degrading at ${Math.round(Math.abs(slope) * 100) / 100} pts/run — floor ${breach.floor}% likely breached in ~${breach.runsToFloor} run(s) at current pace.`
+      : slope > 1e-6
+        ? "Pass rate improving — no projected breach."
+        : slope < -1e-6
+          ? floor != null
+            ? `Pass rate degrading at ${Math.round(Math.abs(slope) * 100) / 100} pts/run — floor ${floor}% already reached or floor \u2265 current rate; no future projection.`
+            : `Pass rate degrading at ${Math.round(Math.abs(slope) * 100) / 100} pts/run — no passRateFloor given, so no breach projection.`
+          : "Pass rate flat across this window — no extrapolation signal.",
+    method: "least-squares linear fit on pass rate; naive extrapolation, not a guarantee",
+    hint: "Pair with pulse_get_trends for the underlying data.",
+  };
+}
+
 async function toolInspectTrace(args) {
   const { dir, report } = await readReport();
   const test = findTest(report, args || {});
@@ -1050,7 +1116,8 @@ async function toolInspectTrace(args) {
   if (!events) {
     return { error: `Trace file not found on disk at ${request.path}.` };
   }
-  const summary = summarizeTrace(events);
+  const traceDepth = Math.min(Math.max(parseInt(args?.traceDepth, 10) || 30, 1), 200);
+  const summary = summarizeTrace(events, traceDepth);
   return {
     test: { id: test.id, name: test.name, status: effectiveStatus(test) },
     tracePath: request.path,
@@ -1491,15 +1558,30 @@ const TOOLS = [
     handler: toolGetTrends,
   },
   {
+    name: "pulse_predict",
+    description:
+      "Extrapolate the pass-rate trend across the archived history window (least-squares fit) and report whether/when a pass-rate floor would be breached at the current pace. Verdicts: improving / degrading / flat; flat data yields no projection. Naive math on existing archives — no ML.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        runs: { type: "number", description: "History window length (default 10, 3–15)" },
+        passRateFloor: { type: "number", description: "Policy floor in % (e.g. 90). Omit for direction-only verdict." },
+      },
+      additionalProperties: false,
+    },
+    handler: toolPredict,
+  },
+  {
     name: "pulse_inspect_trace",
     description:
-      "Open the Playwright trace.zip for a test and extract a bounded action timeline from INSIDE the trace — up to the first 30 accepted actions (selector, duration, source line) plus up to 5 failing actions with truncated errors. attempt='final' (default, the outcome-determining attempt) or 'retry-N'; unavailable attempts return an error listing what exists. No other reporter reads inside traces for agents.",
+      "Open the Playwright trace.zip for a test and extract a bounded action timeline from INSIDE the trace — up to the first N accepted actions (selector, duration, source line; traceDepth, default 30, cap 200) plus up to 5 failing actions with truncated errors. attempt='final' (default, the outcome-determining attempt) or 'retry-N'; unavailable attempts return an error listing what exists. No other reporter reads inside traces for agents.",
     inputSchema: {
       type: "object",
       properties: {
         testId: { type: "string", description: "Test id from pulse_list_tests" },
         testName: { type: "string", description: "Exact or unique-substring test name" },
         attempt: { type: "string", description: "Which recorded attempt to inspect: 'final' (default) or 'retry-1', 'retry-2', … as listed in attemptsAvailable" },
+        traceDepth: { type: "number", description: "Max timeline actions returned (default 30, cap 200)" },
       },
       additionalProperties: false,
     },
@@ -1570,6 +1652,20 @@ function textResult(id, obj, isError = false) {
   const payload = { content: [{ type: "text", text: JSON.stringify(obj) }] };
   if (isError) payload.isError = true;
   jsonResponse(id, payload);
+}
+
+function jsonResource(id, uri, obj) {
+  jsonResponse(id, {
+    contents: [
+      { uri, mimeType: "application/json", text: JSON.stringify(obj, null, 2) },
+    ],
+  });
+}
+
+function textResource(id, uri, text) {
+  jsonResponse(id, {
+    contents: [{ uri, mimeType: "text/plain", text }],
+  });
 }
 
 function imageResult(id, textObj, imageBlock, isError = false) {
@@ -1705,7 +1801,54 @@ const METHOD_TABLE = {
     });
   },
   async "resources/list"(id) {
-    jsonResponse(id, { resources: [] });
+    // Read-only resource surface over the same data the tools serve — agents
+    // that prefer pull-style context can subscribe/refresh via resources.
+    const resources = [
+      {
+        uri: "pulse://summary/latest",
+        name: "Latest run summary",
+        description: "Totals, pass rate, duration, flake for the newest Pulse run.",
+        mimeType: "application/json",
+      },
+      {
+        uri: "pulse://trends/recent",
+        name: "Recent runs trend (last 10)",
+        description: "Per-run pass rates, stability score, flaky identities — the pulse_get_trends view.",
+        mimeType: "application/json",
+      },
+      {
+        uri: "pulse://report/current",
+        name: "Current Pulse report (raw)",
+        description: "The full playwright-pulse-report.json as-is.",
+        mimeType: "application/json",
+      },
+    ];
+    jsonResponse(id, { resources });
+  },
+  async "resources/read"(id, params) {
+    const uri = params?.uri;
+    try {
+      if (uri === "pulse://summary/latest") {
+        const tool = TOOLS.find((t) => t.name === "pulse_get_summary");
+        const data = await tool.handler({});
+        return jsonResource(id, uri, data);
+      }
+      if (uri === "pulse://trends/recent") {
+        const tool = TOOLS.find((t) => t.name === "pulse_get_trends");
+        const data = await tool.handler({ runs: 10 });
+        return jsonResource(id, uri, data);
+      }
+      if (uri === "pulse://report/current") {
+        const { dir, report } = await readReport();
+        if (!report) {
+          return textResource(id, uri, "No Pulse report found. Run generate-report first.");
+        }
+        return jsonResource(id, uri, report);
+      }
+      errorResponse(id, -32602, `Unknown resource: ${uri}. Available: pulse://summary/latest, pulse://trends/recent, pulse://report/current`);
+    } catch (e) {
+      errorResponse(id, -32603, `Resource read failed: ${e.message}`);
+    }
   },
   async "resources/templates/list"(id) {
     jsonResponse(id, { resourceTemplates: [] });
