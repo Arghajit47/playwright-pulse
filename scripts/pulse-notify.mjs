@@ -92,6 +92,66 @@ function authToken() {
   return pass ? pass.slice("password=".length) : null;
 }
 
+// ---- generic webhook emitter --------------------------------------------
+// One hardened outbound path, four body shapes. The brief is the same text
+// the step summary uses; templates are presentation only.
+function webhookBody(template, text) {
+  switch (template) {
+    case "slack":
+      return { text: "Pulse test run brief", blocks: [{ type: "section", text: { type: "mrkdwn", text } }] };
+    case "discord":
+      return { content: text }; // content cap handled by the brief size itself
+    case "teams":
+      return {
+        type: "message",
+        attachments: [{ contentType: "application/vnd.microsoft.card.thumbnail", content: { title: "Pulse test run brief", text } }],
+      };
+    case "json":
+    default:
+      return { text, source: "pulse-notify", template: "json", ts: new Date().toISOString() };
+  }
+}
+
+async function doWebhook(dir) {
+  const url = argValue("--webhook-url") || process.env.PULSE_WEBHOOK_URL;
+  const template = (argValue("--webhook-template") || process.env.PULSE_WEBHOOK_TEMPLATE || "json").toLowerCase();
+  if (!url) {
+    console.error(chalk.red("pulse-notify: --webhook-url requires a URL operand (or set PULSE_WEBHOOK_URL)"));
+    process.exit(2);
+  }
+  if (!/^https?:\/\//i.test(url)) {
+    console.error(chalk.red("pulse-notify: webhook URL must start with http:// or https://"));
+    process.exit(2);
+  }
+  const allowed = ["json", "slack", "discord", "teams"];
+  if (!allowed.includes(template)) {
+    console.error(chalk.red(`pulse-notify: --webhook-template must be one of ${allowed.join(", ")}`));
+    process.exit(2);
+  }
+  const text = await briefTextForCli(dir);
+  const body = webhookBody(template, text);
+  // Same hardened outbound as the GH emitter: status captured, body inspected,
+  // failure messages NEVER echo the URL (may itself contain a secret token).
+  const { execFileSync } = await import("child_process");
+  let stdout;
+  try {
+    stdout = execFileSync("curl", ["-s", "--fail-with-body", "-w", "\n%{http_code}", "-X", "POST", ...["-H", "Content-Type: application/json"], "--data", JSON.stringify(body), url], { encoding: "utf-8", timeout: 30000, stdio: ["ignore", "pipe", "pipe"] });
+  } catch (e) {
+    // curl nonzero (network/TLS/--fail-with-body body included in stdout)
+    const out = (e.stdout || "").trim();
+    const status = out.split("\n").pop();
+    console.error(chalk.red(`pulse-notify: webhook delivery failed (${e.status ?? "network"}${status && status !== String(e.status) ? `, HTTP ${status}` : ""})`));
+    process.exit(2);
+  }
+  const lines = stdout.trim().split("\n");
+  const httpStatus = parseInt(lines.pop(), 10);
+  if (httpStatus < 200 || httpStatus >= 300) {
+    console.error(chalk.red(`pulse-notify: webhook rejected with HTTP ${httpStatus} — check the endpoint (${template} body shape)`));
+    process.exit(2);
+  }
+  console.log(chalk.green(`pulse-notify: brief delivered via webhook (${template}) — HTTP ${httpStatus}`));
+}
+
 async function doStepSummary(dir) {
   const file = process.env.GITHUB_STEP_SUMMARY;
   if (!file) {
@@ -166,7 +226,14 @@ async function main() {
   const dir = argValue("--outputDir") || process.env.PULSE_REPORT_DIR || null;
   if (has("--step-summary")) return doStepSummary(dir);
   if (has("--pr-comment")) return doPrComment(dir);
-  console.error("pulse-notify: pass --step-summary or --pr-comment (see script header).");
+  if (
+    has("--webhook-url") ||
+    has("--webhook-template") ||
+    process.env.PULSE_WEBHOOK_URL != null
+  ) {
+    return doWebhook(dir);
+  }
+  console.error("pulse-notify: pass --step-summary, --pr-comment, or --webhook-url (see script header).");
   process.exit(2);
 }
 
