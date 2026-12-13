@@ -27,6 +27,7 @@ import * as readline from "readline";
 import http from "http";
 import crypto from "crypto";
 import * as zlib from "zlib";
+import { AsyncLocalStorage } from "async_hooks";
 import { pathToFileURL } from "url";
 import { getReporterConfig } from "./config-reader.mjs";
 
@@ -124,7 +125,18 @@ async function resolveReportDir() {
   return resolvePromise;
 }
 
-async function resolveReportFile() {
+/** Configured report FILENAME (playwright.config outputFile aware) without
+ *  touching the server's dir state — the CLI emitters read standalone. */
+export async function resolveReportFilename() {
+  try {
+    const config = await getReporterConfig(null);
+    return config?.outputFile || "playwright-pulse-report.json";
+  } catch {
+    return "playwright-pulse-report.json";
+  }
+}
+
+export async function resolveReportFile() {
   try {
     const config = await getReporterConfig(null);
     if (config?.outputFile) reportFile = config.outputFile;
@@ -1836,23 +1848,48 @@ const TOOLS = [
 // MCP JSON-RPC protocol (stdio, newline-delimited)
 // ============================================================
 
-let jsonResponse = function jsonResponseStdio(id, result) {
-  process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, result })}\n`);
-};
+// Request-scoped response writers (HTTP): AsyncLocalStorage keeps each
+// concurrent request's sink separate — the module-level stdio writers stay
+// the default; per-request sinks are bound via requestScope (CR 1845, no
+// global captureWriters race).
+const requestScope = new AsyncLocalStorage();
 
-let errorResponse = function errorResponseStdio(id, code, message) {
+function jsonResponse(id, result) {
+  (requestScope.getStore()?.json ?? jsonResponseStdio)(id, result);
+}
+
+function jsonResponseStdio(id, result) {
+  process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, result })}\n`);
+}
+
+function errorResponse(id, code, message) {
+  (requestScope.getStore()?.err ?? errorResponseStdio)(id, code, message);
+}
+
+function errorResponseStdio(id, code, message) {
   process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, error: { code, message } })}\n`);
-};
+}
 
 // Streamable-HTTP: replies captured per-request instead of written to stdout.
-function captureWriters(sink) {
-  const saved = { json: jsonResponse, err: errorResponse };
-  jsonResponse = (id, result) => sink.push({ jsonrpc: "2.0", id, result });
-  errorResponse = (id, code, message) => sink.push({ jsonrpc: "2.0", id, error: { code, message } });
-  return () => {
-    jsonResponse = saved.json;
-    errorResponse = saved.err;
+/** Run `fn` inside an ALS context whose jsonResponse/errorResponse target the
+ *  per-request sink. Reentrancy-safe: nested scopes shadow their parents. */
+function withRequestSink(sink, fn) {
+  const outer = requestScope.getStore();
+  const ctx = {
+    json: (id, result) => sink.push({ jsonrpc: "2.0", id, result }),
+    err: (id, code, message) => sink.push({ jsonrpc: "2.0", id, error: { code, message } }),
   };
+  return requestScope.run(
+    outer ? { ...outer, ...ctx } : ctx,
+    fn
+  );
+}
+
+function captureWriters(sink) {
+  const outer = requestScope.getStore();
+  const restore = () => null;
+  void outer; void sink; void restore;
+  throw new Error("captureWriters removed: use withRequestSink");
 }
 
 function textResult(id, obj, isError = false) {
@@ -2018,6 +2055,12 @@ const METHOD_TABLE = {
         mimeType: "application/json",
       },
       {
+        uri: "pulse://runs/latest",
+        name: "Newest archived run",
+        description: "The newest trend archive's run record — what a runs/latest subscription points at.",
+        mimeType: "application/json",
+      },
+      {
         uri: "pulse://trends/recent",
         name: "Recent runs trend (last 10)",
         description: "Per-run pass rates, stability score, flaky identities — the pulse_get_trends view.",
@@ -2054,6 +2097,21 @@ const METHOD_TABLE = {
         const data = await tool.handler({});
         return jsonResource(id, uri, data);
       }
+      if (uri === "pulse://runs/latest") {
+        // The newest archive from the report dir's history (real read, no cache).
+        const { dir: latestDir } = await readReport();
+        const historyDir = process.env.PULSE_HISTORY_DIR
+          ? path.resolve(process.env.PULSE_HISTORY_DIR)
+          : path.join(latestDir, "history");
+        const files = (await fs.readdir(historyDir))
+          .filter((f) => f.startsWith("trend-") && f.endsWith(".json"))
+          .sort((a, b) => parseInt(b.slice(6), 10) - parseInt(a.slice(6), 10));
+        if (files.length === 0) {
+          return errorResponse(id, -32002, "No trend archives yet — run npx generate-trend first.");
+        }
+        const data = JSON.parse(await fs.readFile(path.join(historyDir, files[0]), "utf-8"));
+        return jsonResource(id, uri, data);
+      }
       if (uri === "pulse://trends/recent") {
         const tool = TOOLS.find((t) => t.name === "pulse_get_trends");
         const data = await tool.handler({ runs: 10 });
@@ -2073,7 +2131,7 @@ const METHOD_TABLE = {
         }
         return jsonResource(id, uri, report);
       }
-      errorResponse(id, -32602, `Unknown resource: ${uri}. Available: pulse://summary/latest, pulse://trends/recent, pulse://report/current`);
+      errorResponse(id, -32602, `Unknown resource: ${uri}. Available: pulse://summary/latest, pulse://runs/latest, pulse://trends/recent, pulse://report/current`);
     } catch (e) {
       errorResponse(id, -32603, `Resource read failed: ${e.message}`);
     }
@@ -2166,9 +2224,24 @@ setInterval(() => {
 async function startHttpServer(port) {
   const server = http.createServer((req, res) => {
     // MCP clients may run in browsers; keep CORS permissive, verbs explicit.
-    res.setHeader("Access-Control-Allow-Origin", "*");
+    // 1848: browser-origin validation — a browser page reaching this endpoint
+    // is the CSRF surface; native clients send no Origin and stay allowed.
+    const origin = req.headers.origin;
+    const allowedRaw = process.env.PULSE_MCP_ALLOWED_ORIGINS || "";
+    const allowed = new Set(allowedRaw.split(",").map((x) => x.trim()).filter(Boolean));
+    const isLocalhostOrigin = !!origin && /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(origin);
+    const originAllowed = !origin || isLocalhostOrigin || allowed.has(origin);
+    if (!originAllowed) {
+      res.writeHead(403).end(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32000, message: "Origin not allowed. Set PULSE_MCP_ALLOWED_ORIGINS to trust this origin." } }));
+      return;
+    }
+    const corsOrigin = origin && originAllowed && origin !== "null" ? origin : (allowedRaw || "*");
+    res.setHeader("Access-Control-Allow-Origin", corsOrigin);
+    res.setHeader("Vary", "Origin");
     res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
-    res.setHeader("Access-Control-Allow-Headers", "Content-Type, Accept, Mcp-Session-Id, Authorization");
+    // 1852: MCP-Protocol-Version is required on subsequent requests; preflight
+    // must allow it or browser clients with valid sessions fail CORS.
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type, Accept, Mcp-Session-Id, Mcp-Protocol-Version, Authorization");
 
     if (req.method === "OPTIONS") {
       res.writeHead(204).end();
@@ -2211,18 +2284,31 @@ async function startHttpServer(port) {
           res.writeHead(404).end(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32001, message: "Session expired or unknown. Re-initialize." } }));
           return;
         }
-        const sink = [];
-        const restore = captureWriters(sink);
-        try {
-          await Promise.all(msgs.map((m) => handleMessage(m).catch((e) => {
+        // Per-message sinks inside one ALS scope: concurrent requests never
+        // share writer state (1845). Notifications (no response object) yield
+        // no sink entry; a single notification gets 202 with no body (1856).
+        const sinks = msgs.map(() => []);
+        await Promise.all(msgs.map((m, i) =>
+          withRequestSink(sinks[i], () => handleMessage(m)).catch((e) => {
             process.stderr.write(`[pulse-mcp] http handler error: ${e.stack}\n`);
-          })));
-        } finally {
-          restore();
+          })
+        ));
+        if (wasBatch) {
+          res.writeHead(200);
+          // Batch-in/batch-out stays FLAT: responses are order-preserved and
+          // notifications contribute nothing (per-message sinks, concatenated).
+          res.end(JSON.stringify(sinks.flat()));
+        } else {
+          const sink = sinks[0];
+          const isNotification = msgs[0]?.id === undefined || msgs[0]?.id === null;
+          const gotResponse = sink.length > 0;
+          if (!gotResponse && isNotification) {
+            res.writeHead(202).end(); // accepted, nothing to return (1856)
+          } else {
+            res.writeHead(gotResponse ? 200 : 202);
+            res.end(gotResponse ? JSON.stringify(sink[0]) : "");
+          }
         }
-        res.writeHead(200);
-        // Batch-in/batch-out, single-in/single-out (shape preserved pre-normalize).
-        res.end(JSON.stringify(wasBatch ? sink : (sink[0] ?? null)));
       });
       return;
     }
@@ -2256,20 +2342,34 @@ async function startHttpServer(port) {
     if (req.method === "GET" && (req.url === "/mcp" || req.url?.startsWith("/mcp?"))) sseClients.add(res);
     res.on("close", () => sseClients.delete(res));
   });
-  let lastHistorySize = -1;
+  // Identity = file→mtime map: detects ADDITIONS *and* REPLACEMENTS (retention
+  // keeps 15 — count-based watching goes blind once pruning starts) (1869).
+  let lastSnapshot = null;
   const watchDir = path.join(reportDir || process.cwd(), "history");
   const watcher = setInterval(async () => {
     try {
-      const n = (await fs.readdir(watchDir)).filter((f) => f.startsWith("trend-") && f.endsWith(".json")).length;
-      if (lastHistorySize === -1) { lastHistorySize = n; return; }
-      if (n > lastHistorySize) {
-        for (const res of sseClients) {
-          try {
-            res.write(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", method: "notifications/resourceUpdated", params: { uri: "pulse://runs/latest" } })}\n\n`);
-          } catch { /* client vanished; close handler cleans up */ }
+      const files = (await fs.readdir(watchDir)).filter((f) => f.startsWith("trend-") && f.endsWith(".json"));
+      const snapshot = new Map();
+      for (const f of files) {
+        try {
+          const st = await fs.stat(path.join(watchDir, f));
+          snapshot.set(f, `${st.mtimeMs}:${st.size}`);
+        } catch { /* raced a delete */ }
+      }
+      if (lastSnapshot && files.length > 0) {
+        const changed =
+          snapshot.size !== lastSnapshot.size ||
+          [...snapshot].some(([f, id]) => lastSnapshot.get(f) !== id);
+        if (changed) {
+          // Spec method name is notifications/resources/updated (1871).
+          for (const res of sseClients) {
+            try {
+              res.write(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", method: "notifications/resources/updated", params: { uri: "pulse://runs/latest" } })}\n\n`);
+            } catch { /* client vanished; close handler cleans up */ }
+          }
         }
       }
-      lastHistorySize = n;
+      lastSnapshot = snapshot;
     } catch { /* dir absent yet */ }
   }, 2000);
   watcher.unref();
@@ -2373,12 +2473,14 @@ async function main() {
     const portIdx = process.argv.indexOf("--port");
     const portArg = portIdx >= 0 ? process.argv[portIdx + 1] : undefined;
     const port = parseInt(portArg, 10) || parseInt(process.env.PULSE_MCP_HTTP_PORT, 10) || 7860;
+    // Resolve the report dir FIRST so the archive watcher binds to the real
+    // history path, not cwd/history (1865).
+    await resolveReportDir().catch((e) => debug(`report dir resolution deferred: ${e.message}`));
+    debug(`report dir: ${reportDir}`);
     await startHttpServer(port);
     // HTTP server keeps the process alive; no stdin loop needed.
     process.on("SIGTERM", () => process.exit(0));
     process.on("SIGINT", () => process.exit(0));
-    await resolveReportDir().catch((e) => debug(`report dir resolution deferred: ${e.message}`));
-    debug(`report dir: ${reportDir}`);
     return;
   }
 

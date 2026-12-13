@@ -272,8 +272,11 @@ class PlaywrightPulseReporter {
             codeSnippet = this.extractCodeSnippet(test.location.file, test.location.line, test.location.column);
         }
         // 1. Get Spec File Name
+        // Repo-relative path (falls back to basename when outside cwd): CODEOWNERS
+        // routing and GitHub annotations both need the real path, not a basename.
         const specFileName = ((_e = test.location) === null || _e === void 0 ? void 0 : _e.file)
-            ? path.basename(test.location.file)
+            ? path.relative(process.cwd(), test.location.file).split(path.sep).join("/") ||
+                path.basename(test.location.file)
             : "n/a";
         // 2. Get Describe Block Name
         // Check if the immediate parent is a 'describe' block

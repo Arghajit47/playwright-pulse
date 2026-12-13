@@ -29,12 +29,14 @@ const MAX_HISTORY_FILES = 15; // Store last 15 runs
 // precedence over the count-based keeps-15 default; both can coexist).
 const PRUNE_ARG = argValue("--prune");
 const PRUNE_DAYS = (() => {
+  if (argIndex("--prune") < 0) return null; // flag absent → count-based default
   const m = typeof PRUNE_ARG === "string" ? PRUNE_ARG.match(/^([0-9]+)d?$/) : null;
-  if (!m && PRUNE_ARG != null) {
+  // Missing operand (trailing --prune) or a non-Nd value are both misconfigs.
+  if (!m) {
     console.error(chalk.red("generate-trend: --prune expects a number of days, e.g. --prune 90d"));
     process.exit(2);
   }
-  return m ? parseInt(m[1], 10) : null;
+  return parseInt(m[1], 10);
 })();
 
 const args = process.argv.slice(2);
@@ -111,6 +113,13 @@ async function archiveCurrentRunData() {
     // ARCHIVE's run object (the reader side filters on it).
     // (indexOf == -1 must NOT resolve to argv[0] — guard with argValue-style lookup.)
     const branchFlagIdx = process.argv.indexOf("--branch");
+    if (branchFlagIdx >= 0) {
+      const operand = process.argv[branchFlagIdx + 1];
+      if (!operand || operand === "--branch" || operand.startsWith("--")) {
+        console.error(chalk.red('generate-trend: --branch requires a name operand (e.g. --branch "feature/login")'));
+        process.exit(2);
+      }
+    }
     const archiveBranch =
       (branchFlagIdx >= 0 ? process.argv[branchFlagIdx + 1] : undefined) ||
       currentReportData?.run?.branch ||
@@ -202,8 +211,33 @@ async function pruneOldHistoryFiles(historyDir) {
   }
 }
 
+// Validate --export BEFORE any archive write/prune runs (fail-fast):
+// a trailing --export or a bogus format must not complete side effects first.
+argIndex("--export") >= 0 &&
+  (() => {
+    const fmt = argValue("--export");
+    if (fmt !== undefined && fmt !== "csv" && fmt !== "json") {
+      console.error(chalk.red(`generate-trend: --export expects csv or json (got "${fmt}")`));
+      process.exit(2);
+    }
+    if (fmt === undefined && argIndex("--export") !== argv.length - 1 && !/^--?[a-z]/.test(argv[argIndex("--export") + 1] || "--")) {
+      // operand exists but is another flag → user forgot the format
+      console.error(chalk.red('generate-trend: --export requires a format operand (csv|json)'));
+      process.exit(2);
+    }
+    if (fmt === undefined && argIndex("--export") === argv.length - 1 && argv.length > 1) {
+      // trailing --export: default csv, but only when unambiguous — keep csv
+      return;
+    }
+  })();
+
+function csvCell(v) {
+  const str = String(v ?? "");
+  return /["\n,]/.test(str) ? '"' + str.replace(/"/g, '""') + '"' : str;
+}
+
 async function exportTrends(historyDir, outDir) {
-  const fmt = (argIndex("--export") >= 0 ? (argValue("--export") || "csv") : null);
+  const fmt = argIndex("--export") >= 0 ? (argValue("--export") || "csv") : null;
   if (!fmt) return;
   if (!["csv", "json"].includes(fmt)) {
     console.error(chalk.red(`generate-trend: --export expects csv or json (got "${fmt}")`));
@@ -233,7 +267,7 @@ async function exportTrends(historyDir, outDir) {
   }
   const out = fmt === "csv"
     ? ["timestamp,branch,total,passed,failed,skipped,flaky,passRatePct,durationMs"]
-        .concat(rows.map((r) => Object.values(r).join(",")))
+        .concat(rows.map((r) => Object.values(r).map(csvCell).join(",")))
         .join("\n")
     : JSON.stringify(rows, null, 2);
   const outFile = path.join(outDir, fmt === "csv" ? "pulse-trends.csv" : "pulse-trends.json");

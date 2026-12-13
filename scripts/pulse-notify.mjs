@@ -15,7 +15,7 @@
 import * as fs from "fs/promises";
 import path from "path";
 import { execFileSync } from "child_process";
-import { briefTextForCli, quarantineReadiness } from "./pulse-mcp-server.mjs";
+import { briefTextForCli, quarantineReadiness, resolveReportFilename } from "./pulse-mcp-server.mjs";
 
 let chalk = null;
 try {
@@ -166,10 +166,11 @@ function authToken() {
 // Emits ::error workflow commands (file,line::message) — GitHub renders them
 // as file annotations on the PR/commit without any app-token plumbing.
 async function doAnnotations(dir) {
-  // read the report directly — annotations need file+name, nothing else
+  // Same filename the reporter wrote (playwright.config outputFile aware, 1880).
+  const filename = await resolveReportFilename();
   const reportPath = path.join(
     dir || process.env.PULSE_REPORT_DIR || "pulse-report",
-    "playwright-pulse-report.json"
+    filename
   );
   let data;
   try {
@@ -183,10 +184,16 @@ async function doAnnotations(dir) {
     return st === "failed" || st === "flaky";
   });
   for (const t of bad) {
-    const file = t.spec_file || "unknown.spec.js";
-    const msg = `${(t.final_status || t.status).toUpperCase()}: ${t.name.replace(/[\n\r]/g, " ").slice(0, 180)}${t.message ? " — " + String(t.message).split("\n")[0].slice(0, 160) : ""}`;
+    const st = (t.final_status || t.status);
+    // Workflow-command escaping (1885) — see the GitHub toolkit docs:
+    // properties (%, CR, LF, :, ,) and data (%, CR, LF).
+    const escProp = (v) => String(v).replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A").replace(/:/g, "%3A").replace(/,/g, "%2C");
+    const escData = (v) => String(v).replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
+    const file = escProp(t.spec_file || "unknown.spec.js");
+    const title = escProp(`Pulse ${st}`);
+    const msg = `${st.toUpperCase()}: ${t.name.replace(/[\n\r]/g, " ").slice(0, 180)}${t.message ? " — " + String(t.message).split("\n")[0].slice(0, 160) : ""}`;
     // ::error emits on stdout; GitHub Actions picks them up
-    console.log(`::error file=${file},line=1,title=Pulse ${t.final_status || t.status}::${msg}`);
+    console.log(`::error file=${file},line=1,title=${title}::${escData(msg)}`);
   }
   if (bad.length === 0) console.log(chalk.green("pulse-notify: no failed/flaky tests — no annotations to emit"));
 }
@@ -219,11 +226,16 @@ async function doQuarantine(dir) {
     "import { test } from \"@playwright/test\";",
     "",
     "export const isQuarantined = new Set([",
+    // identity strings are the testKey contract (name + [`browser`] tag);
+    // the hook below matches on the SAME projection.
     ...q.candidates.map((c) => `  ${JSON.stringify(c.identity)}, // ${c.consecutiveBadRuns} consecutive bad runs; last passed: ${c.lastPassed ?? "never in window"}`),
     "]);",
     "",
     "test.beforeEach(({ }, testInfo) => {",
-    "  test.skip(isQuarantined.has(testInfo.titlePath.join(\" > \")), \"Quarantined: recurring flake — see Pulse brief\");",
+    '  const id = testInfo.titlePath.join(" > ");',
+    '  const tagged = `${id} [${testInfo.project?.name ?? ""}]`;',
+    '  // identity = titlePath (+ `[project]` tag when browser-tagged)',
+    "  test.skip(isQuarantined.has(id) || isQuarantined.has(tagged), \"Quarantined: recurring flake — see Pulse brief\");",
     "});",
     "```",
     "",
@@ -245,12 +257,30 @@ async function doQuarantine(dir) {
 // ---- generic webhook emitter --------------------------------------------
 // One hardened outbound path, four body shapes. The brief is the same text
 // the step summary uses; templates are presentation only.
-function webhookBody(template, text) {
+// Per-provider payload caps (1888): the brief's item counts don't bound TEXT
+// length; long failure titles can blow past hard API limits and the delivery
+// dies with a generic HTTP error. Truncate with a visible marker instead.
+const WEBHOOK_CAPS = {
+  slack: 3000, // section.text mrkdwn hard cap (text field too)
+  discord: 2000, // content hard cap
+  teams: 28000, // card text (28k sensible bound, well under the true limits)
+  json: 60000, // custom consumers: generous but finite
+};
+function clampFor(template, text) {
+  const cap = WEBHOOK_CAPS[template] ?? WEBHOOK_CAPS.json;
+  // JSON.stringify overhead + envelope keys reserve ~300 chars on small caps.
+  const limit = Math.max(cap - 300, 500);
+  if (text.length <= limit) return text;
+  return text.slice(0, limit - 20) + "\n… [truncated to fit the provider payload cap]";
+}
+
+function webhookBody(template, rawText) {
+  const text = clampFor(template, rawText);
   switch (template) {
     case "slack":
-      return { text: "Pulse test run brief", blocks: [{ type: "section", text: { type: "mrkdwn", text } }] };
+      return { text: clampFor(template, "Pulse test run brief"), blocks: [{ type: "section", text: { type: "mrkdwn", text } }] };
     case "discord":
-      return { content: text }; // content cap handled by the brief size itself
+      return { content: text };
     case "teams":
       return {
         type: "message",
@@ -434,18 +464,20 @@ async function main() {
     process.exit(2);
   }
   const dir = argValue("--outputDir") || process.env.PULSE_REPORT_DIR || null;
+  // Explicit modes have precedence over the ambient webhook-env fallback (1890):
+  // --annotations with PULSE_WEBHOOK_URL set must emit annotations, not post.
+  // An EMPTY PULSE_WEBHOOK_URL does not constitute a webhook mode either.
   if (has("--step-summary")) return doStepSummary(dir);
   if (has("--pr-comment")) return doPrComment(dir);
-  if (
-    has("--webhook-url") ||
-    has("--webhook-template") ||
-    process.env.PULSE_WEBHOOK_URL != null
-  ) {
-    return doWebhook(dir);
-  }
   if (has("--quarantine")) return doQuarantine(dir);
   if (has("--annotations")) return doAnnotations(dir);
-  console.error("pulse-notify: pass --step-summary, --pr-comment, or --webhook-url (see script header).");
+  const envHook = process.env.PULSE_WEBHOOK_URL;
+  const webhookMode =
+    has("--webhook-url") || has("--webhook-template") || (envHook != null && envHook.trim() !== "");
+  if (webhookMode) return doWebhook(dir);
+  // Only --webhook-template was passed (no URL anywhere): doWebhook reports it.
+  if (has("--webhook-url") || has("--webhook-template")) return doWebhook(dir);
+  console.error("pulse-notify: pass --step-summary, --pr-comment, --quarantine, --annotations, or --webhook-url (see script header).");
   process.exit(2);
 }
 

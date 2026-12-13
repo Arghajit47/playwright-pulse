@@ -48,6 +48,10 @@ const args = process.argv.slice(2);
 function readPolicyFile() {
   const flagIdx = args.indexOf("--config");
   const explicit = flagIdx >= 0 ? args[flagIdx + 1] : null;
+  if (flagIdx >= 0 && (explicit == null || explicit.startsWith("--"))) {
+    console.error(chalk.red('pulse-gate: --config requires a file operand (e.g. --config pulse.config.json)'));
+    process.exit(2);
+  }
   const candidates = [
     explicit,
     path.resolve(process.cwd(), "pulse.config.json"),
@@ -108,6 +112,29 @@ function numFloat(flag, fallback) {
   const n = parseFloat(raw);
   return Number.isFinite(n) ? n : NaN;
 }
+// Policy file numbers get the same validation as CLI flags: a non-numeric
+// policy value (string "oops") must fail fast at startup, not flow through.
+{
+  const checks = [
+    ["maxFlaky", "--max-flaky", true],
+    ["driftPct", "--drift-pct", false],
+    ["driftRuns", "--drift-runs", true],
+    ["maxRuntimePct", "--max-runtime-pct", false],
+    ["ciCost", "--ci-cost", false],
+  ];
+  const badPolicy = [];
+  for (const [key, flag, wantsInt] of checks) {
+    const v = policyValue(flag);
+    if (v == null) continue;
+    const n = wantsInt ? Number.parseInt(String(v), 10) : Number(String(v));
+    if (!Number.isFinite(n) || String(n) !== String(v).trim()) badPolicy.push(`${key}=${JSON.stringify(v)} (expects a number)`);
+  }
+  if (badPolicy.length > 0) {
+    console.error(chalk.red(`pulse-gate: invalid policy value(s) — ${badPolicy.join("; ")}`));
+    process.exit(2);
+  }
+}
+
 const MAX_FLAKY = numInt("--max-flaky", policyValue("--max-flaky") ?? 0);
 const DRIFT_PCT = numFloat("--drift-pct", policyValue("--drift-pct") ?? 50);
 // Keep the raw request for reporting; clamp only what the checks actually use.
@@ -116,8 +143,25 @@ const MAX_RUNTIME_PCT = numFloat("--max-runtime-pct", policyValue("--max-runtime
 const DRIFT_RUNS = Number.isFinite(DRIFT_RUNS_RAW) ? Math.min(Math.max(DRIFT_RUNS_RAW, 2), 15) : NaN;
 const BASELINE_TS = argValue("--baseline-ts");
 const BASELINE_BRANCH = argValue("--baseline-branch");
+{
+  const i = args.indexOf("--baseline-branch");
+  if (i >= 0) {
+    const operand = args[i + 1];
+    if (operand == null || operand.startsWith("--")) {
+      console.error(chalk.red('pulse-gate: --baseline-branch requires a branch name operand'));
+      process.exit(2);
+    }
+  }
+}
 // CI cost quantification: retries burn money. rate = $ per CI minute (env or flag);
 // burn = total retry-wasted time across the run x rate. Absent rate = feature off.
+{
+  const i = args.indexOf("--ci-cost");
+  if (i >= 0 && (args[i + 1] == null || args[i + 1].startsWith("--"))) {
+    console.error(chalk.red("pulse-gate: --ci-cost requires a rate operand (USD per CI minute)"));
+    process.exit(2);
+  }
+}
 const CI_COST_RAW = argValue("--ci-cost") ?? process.env.PULSE_CI_COST_PER_MIN;
 const CI_COST = CI_COST_RAW != null && CI_COST_RAW !== "" ? Number(CI_COST_RAW) : null;
 const CI_COST_KNOWN = CI_COST != null && Number.isFinite(CI_COST) && CI_COST > 0;
@@ -129,6 +173,7 @@ const SKIP_DRIFT = hasFlag("--skip-drift");
   if (Number.isNaN(MAX_FLAKY)) bad.push("--max-flaky expects an integer");
   if (Number.isNaN(DRIFT_PCT)) bad.push("--drift-pct expects a number");
   if (Number.isNaN(DRIFT_RUNS_RAW)) bad.push("--drift-runs expects an integer (2–15)");
+  if (Number.isNaN(MAX_RUNTIME_PCT)) bad.push("--max-runtime-pct expects a percentage number (0 disables)");
   if (CI_COST_RAW != null && !CI_COST_KNOWN) bad.push("--ci-cost / PULSE_CI_COST_PER_MIN expects a positive number (USD per CI minute)");
   if (bad.length > 0) {
     console.error(chalk.red(`pulse-gate: ${bad.join("; ")}`));
@@ -243,6 +288,17 @@ async function main() {
       .map((f) => parseInt(f.slice(HISTORY_FILE_PREFIX.length, -5), 10))
       .filter((n) => !isNaN(n))
       .sort((a, b) => a - b);
+    // The current run's own archive counts as history everywhere EXCEPT as its
+    // own baseline/drift evidence — generate-trend writes it before the gate
+    // reads, so the newest archive IS this run. Drop it by timestamp proximity
+    // (≤2s skew tolerance vs the report's run.timestamp).
+    const currentTs0 = report.run?.timestamp ? new Date(report.run.timestamp).getTime() : null;
+    if (currentTs0 != null && history.length > 0) {
+      const newest = history[history.length - 1];
+      if (Math.abs(newest - currentTs0) <= 2000) {
+        history = history.slice(0, -1);
+      }
+    }
   } catch { /* no history yet */ }
 
   let baseline = null;
@@ -382,7 +438,12 @@ async function main() {
     }
   }
 
-  // ---- CI cost from retries (advisory, never blocks) ----
+  function attemptsBeforeFirst(t) {
+  // retryHistory excludes the deciding attempt → attempts = len + 1.
+  return Array.isArray(t.retryHistory) ? t.retryHistory.length + 1 : 1;
+}
+
+// ---- CI cost from retries (advisory, never blocks) ----
   if (CI_COST_KNOWN) {
     let wastedMs = 0;
     let wastedTests = 0;
@@ -395,24 +456,29 @@ async function main() {
         wastedTests++;
         continue;
       }
-      let attempts = [];
       if (Array.isArray(t.retryHistory)) {
-        // retryHistory = every attempt INCLUDING the deciding one. The waste is
-        // any attempt whose outcome != the deciding outcome: failed attempts
-        // before a flaky pass, and re-runs after the first failure.
-        attempts = t.retryHistory.filter((r) => {
-          const st = r.outcome || r.status || "";
-          return st === "failed" || st === "flaky";
-        });
-      } else if (Array.isArray(t.retries)) {
+        // retryHistory EXCLUDES the deciding attempt (reporter stores only the
+        // retries after the first). For a flaky (recovered) test every entry is
+        // waste; for a permanently failed test the deciding failure is the
+        // LAST entry — the re-runs before it burned the most.
+        const isFlaky = (t.final_status || t.status) === "flaky";
+        const wasteAttempts = isFlaky ? t.retryHistory : t.retryHistory.slice(0, -1);
+        // Permanently failed with a single retryHistory entry → that entry IS
+        // the deciding attempt of a 2-attempt run; waste = 0 (nothing burned).
+        const bounded = isFlaky ? wasteAttempts : (attemptsBeforeFirst(t) > 1 ? wasteAttempts : []);
+        const w = bounded.reduce((acc, r) => acc + (r.duration || 0), 0);
+        if (w > 0) {
+          wastedMs += w;
+          wastedTests++;
+        }
+        continue;
+      }
+      let attempts = [];
+      if (Array.isArray(t.retries)) {
         attempts = t.retries;
       }
       if (attempts.length > 0) {
-        // Flaky = passed on retry: previous failed attempts burned time.
-        // Permanently-failed tests: attempts after the first are the waste.
-        const isFlaky = (t.final_status || t.status) === "flaky";
-        const wasteAttempts = isFlaky ? attempts : attempts.slice(1);
-        const w = wasteAttempts.reduce((acc, r) => acc + (r.duration || 0), 0);
+        const w = attempts.reduce((acc, r) => acc + (r.duration || 0), 0);
         if (w > 0) {
           wastedMs += w;
           wastedTests++;
