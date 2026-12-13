@@ -1384,6 +1384,8 @@ async function toolGetPerformance(args) {
 }
 
 async function toolGetBrief(args) {
+  const fmt = args?.format === "md" || args?.format === "markdown" || args?.format == null
+    ? "markdown" : args?.format;
   // One snapshot for the whole brief: pass the report loaded here into the
   // group/comparison helpers so the headline and the sections always describe
   // the same generation of the report file (standalone tool calls still reload).
@@ -1452,11 +1454,44 @@ async function toolGetBrief(args) {
     ? `1. Triage the top failure group above (pulse_get_test on any listed id for full detail)\n2. Use pulse_diagnose on the largest group's first test for retry/history/trace evidence\n3. Re-run with \`npx playwright test <file> --grep "<name>"\` to reproduce locally`
     : `1. All green — consider archiving this run (generate-trend) and keeping an eye on durationTrendWatch via pulse_get_performance`);
 
+  const markdown = lines.join("\n");
+  if (fmt !== "markdown") {
+    return {
+      format: fmt,
+      text: renderBrief(markdown, fmt),
+      hint: "Rendered from the same markdown brief — one formatter, three skins.",
+    };
+  }
   return {
     format: "markdown",
-    text: lines.join("\n"),
+    text: markdown,
     hint: "Ready to paste into Slack/email. Data is compacted for human reading; use the raw tools for deeper detail.",
   };
+}
+
+function renderBrief(md, format) {
+  if (format === "md" || !format || format === "markdown") return md;
+  if (format === "slack") {
+    // mrkdwn: headings → bold lines, backtick code is native, keep lists.
+    return md
+      .replace(/^# (.+)$/gm, "*$1*")
+      .replace(/^## (.+)$/gm, "*$1*");
+  }
+  if (format === "html") {
+    const esc = (t) => t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    const body = md.split("\n").map((line) => {
+      const inline = (t) => esc(t)
+        .replace(/`([^`]+)`/g, "<code>$1</code>")
+        .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+      if (line.startsWith("# ")) return `<h1>${inline(line.slice(2))}</h1>`;
+      if (line.startsWith("## ")) return `<h2>${inline(line.slice(3))}</h2>`;
+      if (/^- /m.test(line)) return `<li>${inline(line.slice(2))}</li>`;
+      if (!line.trim()) return "";
+      return `<p>${inline(line)}</p>`;
+    }).join("\n");
+    return `<!doctype html>\n<html><body>\n${body}\n</body></html>`;
+  }
+  throw new Error(`Unknown brief format "${format}" (md|html|slack)`);
 }
 
 // ============================================================
@@ -1651,8 +1686,14 @@ const TOOLS = [
   {
     name: "pulse_get_brief",
     description:
-      "A ready-to-paste markdown standup brief of the whole run: headline numbers, failure groups with root-cause signatures, what changed vs the last run, and suggested next steps. For humans (Slack/email), not for further analysis.",
-    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+      "A ready-to-paste standup brief of the whole run: headline numbers, failure groups with root-cause signatures, what changed vs the last run, failure owners (CODEOWNERS), and suggested next steps. For humans (Slack/email), not for further analysis. format: markdown (default) | slack (mrkdwn) | html.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        format: { type: "string", enum: ["md", "markdown", "slack", "html"], description: "Rendering skin (default markdown)" },
+      },
+      additionalProperties: false,
+    },
     handler: toolGetBrief,
   },
 ];
@@ -1855,6 +1896,20 @@ const METHOD_TABLE = {
         mimeType: "application/json",
       },
     ];
+    // trace resources are per-test templates; list the ones this report has.
+    try {
+      const { report } = await readReport();
+      for (const t of (report?.results || []).slice(0, 20)) {
+        if (t.tracePath) {
+          resources.push({
+            uri: `pulse://trace/${t.id}`,
+            name: `Trace: ${t.name}`.slice(0, 80),
+            description: "Bounded trace timeline for this test.",
+            mimeType: "application/json",
+          });
+        }
+      }
+    } catch { /* no report — list just the three statics */ }
     jsonResponse(id, { resources });
   },
   async "resources/read"(id, params) {
@@ -1868,6 +1923,13 @@ const METHOD_TABLE = {
       if (uri === "pulse://trends/recent") {
         const tool = TOOLS.find((t) => t.name === "pulse_get_trends");
         const data = await tool.handler({ runs: 10 });
+        return jsonResource(id, uri, data);
+      }
+      if (uri.startsWith("pulse://trace/")) {
+        const testId = decodeURIComponent(uri.slice("pulse://trace/".length));
+        const tool = TOOLS.find((t) => t.name === "pulse_inspect_trace");
+        const data = await tool.handler({ testId });
+        if (data.error) return textResource(id, uri, `Trace unavailable: ${data.error}`);
         return jsonResource(id, uri, data);
       }
       if (uri === "pulse://report/current") {
@@ -2052,6 +2114,31 @@ async function startHttpServer(port) {
 
     res.writeHead(405).end(JSON.stringify({ error: "Method not allowed" }));
   });
+
+  // Subscriptions: SSE clients (GET /mcp) get a notification whenever a new
+  // trend archive lands. Poll mtimes cheaply; state is dir-size keyed.
+  const sseClients = new Set();
+  server.on("request", (req, res) => {
+    if (req.method === "GET" && (req.url === "/mcp" || req.url?.startsWith("/mcp?"))) sseClients.add(res);
+    res.on("close", () => sseClients.delete(res));
+  });
+  let lastHistorySize = -1;
+  const watchDir = path.join(reportDir || process.cwd(), "history");
+  const watcher = setInterval(async () => {
+    try {
+      const n = (await fs.readdir(watchDir)).filter((f) => f.startsWith("trend-") && f.endsWith(".json")).length;
+      if (lastHistorySize === -1) { lastHistorySize = n; return; }
+      if (n > lastHistorySize) {
+        for (const res of sseClients) {
+          try {
+            res.write(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", method: "notifications/resourceUpdated", params: { uri: "pulse://runs/latest" } })}\n\n`);
+          } catch { /* client vanished; close handler cleans up */ }
+        }
+      }
+      lastHistorySize = n;
+    } catch { /* dir absent yet */ }
+  }, 2000);
+  watcher.unref();
 
   await new Promise((r) => server.listen(port, "127.0.0.1", () => r()));
   process.stderr.write(`[pulse-mcp] streamable-http listening on http://localhost:${port}/mcp\n`);
