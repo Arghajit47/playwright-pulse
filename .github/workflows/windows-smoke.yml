@@ -1,0 +1,65 @@
+name: windows-smoke
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+jobs:
+  gate-notify-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Install
+        run: npm install
+
+      - name: Syntax check (all shipped scripts)
+        shell: pwsh
+        run: |
+          $scripts = @(
+            "scripts/pulse-gate.mjs",
+            "scripts/pulse-notify.mjs",
+            "scripts/generate-trend.mjs",
+            "scripts/pulse-mcp-server.mjs",
+            "scripts/pulse-publish.mjs"
+          )
+          foreach ($s in $scripts) { node --check $s }
+          Write-Host "syntax ok on windows"
+
+      - name: Build a fixture report + archive
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path fixture/history | Out-Null
+          # minimal self-contained archive the gate can read
+          $run = @{ id = "smoke"; timestamp = (Get-Date).ToUniversalTime().ToString("o"); totalTests = 2; passed = 1; failed = 1; skipped = 0; flaky = 0; duration = 1000; branch = "main" }
+          $results = @(
+            @{ id = "t1"; name = "passes"; spec_file = "a.spec.js"; status = "passed"; startTime = "2026-01-01T00:00:00Z"; retries = @() },
+            @{ id = "t2"; name = "fails"; spec_file = "b.spec.js"; status = "failed"; startTime = "2026-01-01T00:00:01Z"; retries = @() }
+          )
+          @{ run = $run; results = $results; metadata = @{} } | ConvertTo-Json -Depth 6 | Set-Content fixture/playwright-pulse-report.json
+          @{ run = $run; results = $results; metadata = @{} } | ConvertTo-Json -Depth 6 | Set-Content fixture/history/trend-1797000000000.json
+          Write-Host "fixture written"
+
+      - name: Gate reads the fixture (path-separator proof)
+        shell: pwsh
+        run: node scripts/pulse-gate.mjs --outputDir fixture --history-dir fixture/history --skip-drift --max-flaky 5
+        env:
+          NO_COLOR: "1"
+
+      - name: Notify --annotations renders (cwd/windows newline proof)
+        shell: pwsh
+        run: node scripts/pulse-notify.mjs --outputDir fixture --annotations
+        env:
+          NO_COLOR: "1"
+
+      - name: MCP stdio handshake
+        shell: pwsh
+        run: |
+          '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | node scripts/pulse-mcp-server.mjs
+        env:
+          PULSE_REPORT_DIR: fixture

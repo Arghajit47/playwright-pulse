@@ -42,4 +42,4 @@ Status legend: `[ ] idea` — `[~] sketched` — `[x] shipped`.
 
 - [ ] **Report hosting** — `pulse publish --gh-pages|--s3-bucket`: static report is already self-contained; needs a pusher only.
 - [ ] **`npm pkg fix`** — normalize repository.url (cosmetic, fold into next npm release).
-- [ ] **Windows CI lane** — gate/notify verified on macOS + Linux only so far.
+- [~] **Windows CI lane** — `.github/workflows/windows-smoke.yml` added (syntax ×5 scripts, gate PASS on pwsh-built fixture, annotations render, MCP stdio handshake; validated on the local fixture — green run lands on push). Previously macOS+Linux only.** — gate/notify verified on macOS + Linux only so far.
