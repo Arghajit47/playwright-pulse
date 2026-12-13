@@ -24,6 +24,8 @@
 import * as fs from "fs/promises";
 import * as path from "path";
 import * as readline from "readline";
+import http from "http";
+import crypto from "crypto";
 import * as zlib from "zlib";
 import { pathToFileURL } from "url";
 import { getReporterConfig } from "./config-reader.mjs";
@@ -1640,12 +1642,23 @@ const TOOLS = [
 // MCP JSON-RPC protocol (stdio, newline-delimited)
 // ============================================================
 
-function jsonResponse(id, result) {
+let jsonResponse = function jsonResponseStdio(id, result) {
   process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, result })}\n`);
-}
+};
 
-function errorResponse(id, code, message) {
+let errorResponse = function errorResponseStdio(id, code, message) {
   process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, error: { code, message } })}\n`);
+};
+
+// Streamable-HTTP: replies captured per-request instead of written to stdout.
+function captureWriters(sink) {
+  const saved = { json: jsonResponse, err: errorResponse };
+  jsonResponse = (id, result) => sink.push({ jsonrpc: "2.0", id, result });
+  errorResponse = (id, code, message) => sink.push({ jsonrpc: "2.0", id, error: { code, message } });
+  return () => {
+    jsonResponse = saved.json;
+    errorResponse = saved.err;
+  };
 }
 
 function textResult(id, obj, isError = false) {
@@ -1921,10 +1934,134 @@ async function handleMessage(msg) {
 }
 
 // ============================================================
+// Streamable-HTTP transport (zero-dep; stdio stays the default)
+// ============================================================
+
+const HTTP_SESSIONS = new Map(); // sessionId -> { createdAt, lastSeen }
+const SESSION_TTL_MS = 30 * 60 * 1000;
+
+// Periodic sweep so abandoned-but-never-DELETEd sessions can't grow forever.
+setInterval(() => {
+  const now = Date.now();
+  for (const [k, v] of HTTP_SESSIONS) {
+    if (now - v.lastSeen > SESSION_TTL_MS) HTTP_SESSIONS.delete(k);
+  }
+}, 60 * 1000).unref();
+
+async function startHttpServer(port) {
+  const server = http.createServer((req, res) => {
+    // MCP clients may run in browsers; keep CORS permissive, verbs explicit.
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type, Accept, Mcp-Session-Id, Authorization");
+
+    if (req.method === "OPTIONS") {
+      res.writeHead(204).end();
+      return;
+    }
+    const sid = req.headers["mcp-session-id"];
+    if (sid && HTTP_SESSIONS.has(sid)) HTTP_SESSIONS.get(sid).lastSeen = Date.now();
+
+    if (req.method === "POST") {
+      let body = "";
+      let tooBig = false;
+      req.on("data", (c) => {
+        body += c;
+        if (body.length > 4 * 1024 * 1024) {
+          tooBig = true;
+          res.writeHead(413).end(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Request too large" } }));
+          req.destroy();
+        }
+      });
+      req.on("end", async () => {
+        if (tooBig) return;
+        res.setHeader("Content-Type", "application/json");
+        let msgs;
+        let wasBatch = false;
+        try {
+          msgs = JSON.parse(body);
+          wasBatch = Array.isArray(msgs);
+          msgs = wasBatch ? msgs : [msgs];
+        } catch {
+          res.writeHead(400).end(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }));
+          return;
+        }
+        const isInit = msgs.some((m) => m?.method === "initialize");
+        if (isInit) {
+          const id = crypto.randomUUID();
+          HTTP_SESSIONS.set(id, { createdAt: Date.now(), lastSeen: Date.now() });
+          res.setHeader("Mcp-Session-Id", id);
+        } else if (!HTTP_SESSIONS.has(sid)) {
+          // Unknown/expired session on a non-initialize call: spec-shaped reject.
+          res.writeHead(404).end(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32001, message: "Session expired or unknown. Re-initialize." } }));
+          return;
+        }
+        const sink = [];
+        const restore = captureWriters(sink);
+        try {
+          await Promise.all(msgs.map((m) => handleMessage(m).catch((e) => {
+            process.stderr.write(`[pulse-mcp] http handler error: ${e.stack}\n`);
+          })));
+        } finally {
+          restore();
+        }
+        res.writeHead(200);
+        // Batch-in/batch-out, single-in/single-out (shape preserved pre-normalize).
+        res.end(JSON.stringify(wasBatch ? sink : (sink[0] ?? null)));
+      });
+      return;
+    }
+
+    if (req.method === "GET") {
+      // SSE keep-alive stream (server → client channel; pings keep proxies open).
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream",
+        "Cache-Control": "no-cache",
+        Connection: "keep-alive",
+      });
+      res.write(": pulse-mcp stream open\n\n");
+      const ping = setInterval(() => res.write(`: ping ${Date.now()}\n\n`), 15000);
+      req.on("close", () => clearInterval(ping));
+      return;
+    }
+
+    if (req.method === "DELETE") {
+      if (sid && HTTP_SESSIONS.has(sid)) HTTP_SESSIONS.delete(sid);
+      res.writeHead(202).end();
+      return;
+    }
+
+    res.writeHead(405).end(JSON.stringify({ error: "Method not allowed" }));
+  });
+
+  await new Promise((r) => server.listen(port, "127.0.0.1", () => r()));
+  process.stderr.write(`[pulse-mcp] streamable-http listening on http://localhost:${port}/mcp\n`);
+  process.stderr.write(`[pulse-mcp] POST JSON-RPC to /mcp — GET /mcp opens SSE — DELETE closes the session.\n`);
+  return server;
+}
+
+// ============================================================
 // Main loop
 // ============================================================
 
 async function main() {
+  // Transport selection: stdio (default) or streamable-http (--http/--port/PULSE_MCP_HTTP_PORT).
+  const wantsHttp =
+    process.argv.includes("--http") ||
+    process.env.PULSE_MCP_HTTP_PORT != null;
+  if (wantsHttp) {
+    const portIdx = process.argv.indexOf("--port");
+    const portArg = portIdx >= 0 ? process.argv[portIdx + 1] : undefined;
+    const port = parseInt(portArg, 10) || parseInt(process.env.PULSE_MCP_HTTP_PORT, 10) || 7860;
+    await startHttpServer(port);
+    // HTTP server keeps the process alive; no stdin loop needed.
+    process.on("SIGTERM", () => process.exit(0));
+    process.on("SIGINT", () => process.exit(0));
+    await resolveReportDir().catch((e) => debug(`report dir resolution deferred: ${e.message}`));
+    debug(`report dir: ${reportDir}`);
+    return;
+  }
+
   // Never let stdout protocol writes crash on client disconnect
   process.stdout.on("error", (e) => {
     if (e.code === "EPIPE") process.exit(0);
