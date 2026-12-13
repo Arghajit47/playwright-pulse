@@ -1412,6 +1412,25 @@ async function toolGetBrief(args) {
     }
     lines.push("");
   }
+  // Owner routing: CODEOWNERS last-match-wins on the spec file. Failed tests
+  // grouped per owner so PR comments/step summaries can @-mention directly.
+  const failedRows = report.results.filter((t) => effectiveStatus(t) === "failed");
+  if (failedRows.length) {
+    const byOwner = new Map();
+    for (const t of failedRows) {
+      const owners = await resolveOwners(dir, t);
+      const key = owners ? owners.join(" ") : "(unowned)";
+      if (!byOwner.has(key)) byOwner.set(key, []);
+      byOwner.get(key).push(t.name || t.id);
+    }
+    if (byOwner.size) {
+      lines.push(`## Failure owners`);
+      for (const [owner, tests] of byOwner) {
+        lines.push(`- ${owner}: ${tests.length} broken — ${tests.slice(0, 3).join(", ")}${tests.length > 3 ? ", …" : ""}`);
+      }
+      lines.push("");
+    }
+  }
   // What-changed runs even on a green run — a recovery (baseline failed,
   // current passes) is exactly what a green-run brief should celebrate.
   const cmp = await toolCompareRuns({ _report: report, _dir: dir, args: {} });
@@ -2038,6 +2057,86 @@ async function startHttpServer(port) {
   process.stderr.write(`[pulse-mcp] streamable-http listening on http://localhost:${port}/mcp\n`);
   process.stderr.write(`[pulse-mcp] POST JSON-RPC to /mcp — GET /mcp opens SSE — DELETE closes the session.\n`);
   return server;
+}
+
+// ============================================================
+// CODEOWNERS (subset sufficient for routing): one rule per line, last match
+// wins (GitHub semantics). Patterns are path prefixes with optional globs —
+// we match on the spec_file path. @org/team and @user both kept verbatim;
+// email owners supported too.
+// ============================================================
+const CODEOWNERS_CACHE = { path: null, rules: [], mtimeMs: 0 };
+
+function parseCodeowners(text) {
+  const rules = [];
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    // format: <pattern> @owner1 @owner2 ... (owners required)
+    const parts = line.split(/\s+/);
+    if (parts.length < 2) continue;
+    rules.push({ pattern: normalizeOwnerPattern(parts[0]), owners: parts.slice(1) });
+  }
+  return rules; // order = file order; LAST match wins at lookup time
+}
+
+function normalizeOwnerPattern(pat) {
+  // GitHub CODEOWNERS: leading "/" anchors to repo root; no leading slash =
+  // matches at any depth (gitignore-style). "/dir/" form = directory.
+  if (pat.startsWith("/")) return pat.slice(1);
+  return pat;
+}
+
+function ownerPatternMatches(pattern, filePath) {
+  // Supported forms: exact path, dir/ (matches anything under it, any depth),
+  // and single-* globs ("*.spec.js", "src/*"). Substring anchors keep it
+  // predictable: reports store repo-relative spec paths.
+  const p = pattern.endsWith("/") ? pattern.slice(0, -1) : pattern;
+  if (p.includes("*")) {
+    const rx = new RegExp(
+      "^" + p.split("*").map((x) => x.replace(/[.+^${}()|[\]\\]/g, "\\$&")).join(".*") + "$"
+    );
+    return rx.test(filePath);
+  }
+  if (pattern.endsWith("/")) return filePath.startsWith(p + "/") || filePath.includes("/" + p + "/");
+  // dir-or-file prefix: "src/lib" matches src/lib/x.ts and src/lib.ts
+  return filePath.startsWith(p) || filePath.includes("/" + p);
+}
+
+function ownersForFile(rules, filePath) {
+  let owners = null;
+  for (const r of rules) {
+    if (ownerPatternMatches(r.pattern, filePath)) owners = r.owners;
+  }
+  return owners; // last match wins; null = no ownership
+}
+
+/** Resolve owners for a test row (cache the CODEOWNERS file per process). */
+async function resolveOwners(dir, test) {
+  const candidates = [
+    path.join(dir, ".github", "CODEOWNERS"),
+    path.resolve(dir, "..", ".github", "CODEOWNERS"),
+    path.join(dir, "docs", "CODEOWNERS"),
+    path.join(dir, "CODEOWNERS"),
+    ".github/CODEOWNERS", // repo-root fallback when report dir != repo root
+  ];
+  for (const c of candidates) {
+    try {
+      const st = await fs.stat(c);
+      if (!st.isFile()) continue;
+      if (CODEOWNERS_CACHE.path !== c || CODEOWNERS_CACHE.mtimeMs !== st.mtimeMs) {
+        CODEOWNERS_CACHE.path = c;
+        CODEOWNERS_CACHE.mtimeMs = st.mtimeMs;
+        CODEOWNERS_CACHE.rules = parseCodeowners(await fs.readFile(c, "utf-8"));
+      }
+      const key = test.spec_file || test.name || "";
+      const owners = ownersForFile(CODEOWNERS_CACHE.rules, key);
+      if (owners) return owners;
+    } catch {
+      /* absent candidate — try next */
+    }
+  }
+  return null;
 }
 
 // ============================================================

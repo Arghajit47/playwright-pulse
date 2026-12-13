@@ -112,6 +112,7 @@ const MAX_FLAKY = numInt("--max-flaky", policyValue("--max-flaky") ?? 0);
 const DRIFT_PCT = numFloat("--drift-pct", policyValue("--drift-pct") ?? 50);
 // Keep the raw request for reporting; clamp only what the checks actually use.
 const DRIFT_RUNS_RAW = numInt("--drift-runs", policyValue("--drift-runs") ?? 5);
+const MAX_RUNTIME_PCT = numFloat("--max-runtime-pct", policyValue("--max-runtime-pct") ?? 0); // 0 = disabled
 const DRIFT_RUNS = Number.isFinite(DRIFT_RUNS_RAW) ? Math.min(Math.max(DRIFT_RUNS_RAW, 2), 15) : NaN;
 const BASELINE_TS = argValue("--baseline-ts");
 const BASELINE_BRANCH = argValue("--baseline-branch");
@@ -359,6 +360,26 @@ async function main() {
     notes.push("drift check disabled (--skip-drift)");
   } else {
     notes.push("no archives — drift check skipped");
+  }
+
+  // ---- runtime drift vs history mean (blocking when flag set) ----
+  if (MAX_RUNTIME_PCT > 0 && history.length > 0 && report.run?.duration != null) {
+    const hist = [];
+    for (const ts of history.slice(-20)) {
+      try {
+        const d = JSON.parse(await fs.readFile(path.join(historyDir, `${HISTORY_FILE_PREFIX}${ts}.json`), "utf-8"))?.run?.duration;
+        if (Number.isFinite(d) && d > 0) hist.push(d);
+      } catch { /* skip unreadable archive */ }
+    }
+    if (hist.length >= 3) {
+      const mean = hist.reduce((a, d) => a + d, 0) / hist.length;
+      const pct = ((report.run.duration - mean) / mean) * 100;
+      if (pct > MAX_RUNTIME_PCT) {
+        breaches.push(`run duration ${(report.run.duration / 1000).toFixed(1)}s is ${Math.round(pct)}% above the ${hist.length}-run mean ${(mean / 1000).toFixed(1)}s (budget +${MAX_RUNTIME_PCT}%)`);
+      } else {
+        notes.push(`runtime ${(report.run.duration / 1000).toFixed(1)}s vs ${hist.length}-run mean ${(mean / 1000).toFixed(1)}s (${pct >= 0 ? "+" : ""}${Math.round(pct)}%, budget +${MAX_RUNTIME_PCT}%)`);
+      }
+    }
   }
 
   // ---- CI cost from retries (advisory, never blocks) ----
