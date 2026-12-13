@@ -78,7 +78,7 @@ async function main() {
   // --- tools/list ---
   r = await call({ jsonrpc: "2.0", id: 2, method: "tools/list" });
   const toolNames = (r.result?.tools || []).map((t) => t.name);
-  check("tools/list has 12 tools", toolNames.length === 12, `got ${toolNames.length}: ${toolNames.join(",")}`);
+  check("tools/list has 13 tools", toolNames.length === 13, `got ${toolNames.length}: ${toolNames.join(",")}`);
   for (const expected of ["pulse_get_summary", "pulse_list_tests", "pulse_get_test", "pulse_get_failure_groups", "pulse_get_attachment", "pulse_get_trace", "pulse_get_trends"]) {
     check(`tool present: ${expected}`, toolNames.includes(expected));
   }
@@ -237,7 +237,7 @@ async function main() {
 
   // --- tools count ---
   r = await call({ jsonrpc: "2.0", id: 24, method: "tools/list" });
-  check("tools/list now has 12", (r.result?.tools || []).length === 12, `got ${(r.result?.tools || []).length}`);
+  check("tools/list now has 13", (r.result?.tools || []).length === 13, `got ${(r.result?.tools || []).length}`);
   for (const expected of ["pulse_inspect_trace", "pulse_diagnose", "pulse_compare_runs", "pulse_get_performance", "pulse_get_brief"]) {
     check(`tool present: ${expected}`, (r.result?.tools || []).some((t) => t.name === expected));
   }
