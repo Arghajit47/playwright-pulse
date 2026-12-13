@@ -5,25 +5,25 @@ Status legend: `[ ] idea` — `[~] sketched` — `[x] shipped`.
 
 ## Top five (compound with each other)
 
-- [ ] **Streamable-HTTP MCP transport** — `pulse-mcp --http --port 7860`, SSE notifications, session resumption. Stdio stays default. Unblocks remote/cloud agents (hosted clients, CI-hosted assistants) hitting the same 12 tools.
+- [x] **Streamable-HTTP MCP transport** — `pulse-mcp --http --port 7860` (51ae601): POST JSON-RPC single/batch, GET SSE keep-alive, DELETE session close, Mcp-Session-Id + TTL sweep, zero deps. Stdio stays default — existing clients unaffected.
 - [ ] **Owner routing (CODEOWNERS → notify)** — parse `.github/CODEOWNERS`, emit per-owner failure sections in PR comments/step summaries ("@team-a: 3 broken, @team-b: 1"). Failure groups get names. Optional gate flag `--ack-owners` requires an owning-team check before pass.
 - [ ] **Quarantine automation** — when a test breaches its flake budget N consecutive runs, notify posts a one-click quarantine comment; accepting applies `@playwright/test` `test.fixme(...)`-style annotation via a generated patch snippet. Closes the loop `playbookHint` only suggests.
-- [ ] **Per-branch baselines** — `pulse-gate --baseline-branch main` so feature runs compare against main's history instead of their own fork. Requires trend archives to tag `branch` metadata (writer change) + gate/MCP reader filter.
-- [ ] **CI cost quantification** — `PULSE_CI_COST_PER_MIN` env → every brief/gate verdict gains `$ burn from retries` (`retryWastedMs` × rate). Finance-level argument for flake fixes, zero new metrics infra.
+- [x] **Per-branch baselines** — `pulse-gate --baseline-branch main` (4148613): reporter stamps run.branch, generate-trend tags archives (--branch/env), gate filters the baseline pool (filter note: N/M archives match). Verified on branch-tagged fixture.
+- [x] **CI cost quantification** — `--ci-cost` / `PULSE_CI_COST_PER_MIN` (4148613): advisory burn line from retryWastedMs / retryHistory failures / legacy retries. Never blocks; bad operand exit 2.
 
 ## MCP surface
 
-- [ ] **Resources + subscriptions** — `resources/list` returns `[]` today; expose `pulse://report/current`, `pulse://trends/<window>`, `pulse://trace/<testId>`; subscribe agents to `pulse://runs/latest` push on archive.
+- [~] **Resources + subscriptions** — `resources/list` returns `[]` today; expose `pulse://report/current`, `pulse://trends/<window>`, `pulse://trace/<testId>`; subscribe agents to `pulse://runs/latest` push on archive.
 - [ ] **`pulse_get_trends --group-by tag/metadata`** — trends sliced by Playwright project, browser, or custom `pulse_description`.
-- [ ] **`pulse_predict`** — naive extrapolation ("at current drift, gate breach in ~N runs"). Pure math on existing archives.
+- [x] **`pulse_predict`** — least-squares pass-rate fit, breach-in-N-runs when floor given (0421e14). Honest verdicts: improving/degrading/flat; no projection from flat data (caught live: degrading slope −2.86 was mislabeled 'flat' in v1).
 - [ ] **`pulse_brief --format md|html|slack`** — same brief, ready-to-paste renderings.
 
 ## Gate & CI
 
-- [ ] **Policy-as-file** — `pulse-gate --config pulse.config.json`: committed policy, no flag drift between repos. Flags override file.
+- [x] **Policy-as-file** — `pulse-gate --config pulse.config.json` (4148613): auto-discovered or explicit; flags override file; precedence note printed; explicit-but-broken file exit 2.
 - [ ] **GitHub check runs + annotations** — red squiggles on PR files tab instead of log-only verdicts (needs an app-token path; current PAT flow stays).
 - [ ] **Duration drift** — `--max-runtime-pct`: pass-rate drift exists, runtime drift doesn't. Data already in archives.
-- [ ] **Generic webhook emitter** — notify `--webhook-url --webhook-template json|slack|teams|discord` (one endpoint shape; outbound HTTP already `--fail-with-body`-hardened).
+- [x] **Generic webhook emitter** — notify `--webhook-url --webhook-template json|slack|discord|teams` (998a49d): hardened curl path, URL never echoed in failures, env path PULSE_WEBHOOK_URL, four error paths verified live.
 
 ## Trends & analytics
 
@@ -36,7 +36,7 @@ Status legend: `[ ] idea` — `[~] sketched` — `[x] shipped`.
 
 - [ ] Python stability score → weighted (flaky ×0.5) to match JS 0.3.6 formula (JS 75 vs PY 56 on identical fixture this week).
 - [ ] JS `pulse-notify` → GitLab + Bitbucket providers (PY 1.0.2 already ships them; port up).
-- [ ] `pulse_inspect_trace` depth — `--trace-depth` flag (cap is first 30 timeline actions today) + auto-expand inside `pulse_diagnose`.
+- [x] `pulse_inspect_trace` depth — `traceDepth` arg (1–200, default 30) (cap is first 30 timeline actions today) + auto-expand inside `pulse_diagnose`.
 
 ## Infra/ops
 
