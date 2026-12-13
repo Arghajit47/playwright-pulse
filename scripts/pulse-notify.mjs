@@ -79,7 +79,77 @@ function repoSlug() {
   return m[1];
 }
 
+/** Origin remote url (empty string when absent). */
+function gitRemoteUrl() {
+  try {
+    return execFileSync("git", ["config", "--get", "remote.origin.url"], { encoding: "utf-8", stdio: ["ignore", "pipe", "ignore"] }).trim();
+  } catch {
+    return "";
+  }
+}
+
 /** Bearer token: env first, then the host's git credential helper. */
+// ---- multi-provider model (ported from PY 1.0.2 pulse_notify.py) ----
+const PROVIDERS = ["github", "gitlab", "bitbucket"];
+
+function detectProvider() {
+  const url = gitRemoteUrl();
+  if (url.includes("github.com")) return "github";
+  if (url.includes("gitlab")) return "gitlab";
+  if (url.includes("bitbucket.org")) return "bitbucket";
+  return null;
+}
+
+function providerAuthToken(provider) {
+  const envNames = {
+    github: ["GH_TOKEN", "GITHUB_TOKEN"],
+    gitlab: ["GITLAB_TOKEN"],
+    bitbucket: ["BITBUCKET_TOKEN"],
+  };
+  for (const n of envNames[provider]) {
+    if (process.env[n]) return process.env[n];
+  }
+  return null;
+}
+
+function providerRepoSlug(provider) {
+  if (provider === "github") return repoSlug();
+  const url = gitRemoteUrl();
+  if (provider === "gitlab") {
+    if (process.env.CI_PROJECT_ID) return process.env.CI_PROJECT_ID;
+    const m = url.match(/gitlab[^/]*\/:\/(.+?)(?:\.git)?$/) || url.match(/gitlab[.][^/]*\/(.+?)(?:\.git)?$/);
+    if (!m) {
+      console.error(chalk.red("pulse-notify: could not derive a GitLab project path from the origin remote"));
+      process.exit(2);
+    }
+    return m[1].replace(/\/+$/, "");
+  }
+  const m2 = url.match(/bitbucket\.org[:/](.+?)(?:\.git)?$/);
+  if (!m2) {
+    console.error(chalk.red("pulse-notify: could not derive a Bitbucket workspace/repo from the origin remote"));
+    process.exit(2);
+  }
+  return m2[1];
+}
+
+function providerApi(provider) {
+  if (provider === "github") {
+    return `https://api.github.com/repos/${providerRepoSlug(provider)}`;
+  }
+  if (provider === "gitlab") {
+    const base = process.env.GITLAB_API_URL || "https://gitlab.com/api/v4";
+    return `${base}/projects/${encodeURIComponent(providerRepoSlug(provider))}`;
+  }
+  const base = process.env.BITBUCKET_API_URL || "https://api.bitbucket.org/2.0";
+  return `${base}/repositories/${providerRepoSlug(provider)}`;
+}
+
+function providerHeaders(provider, token) {
+  if (provider === "gitlab") return { "PRIVATE-TOKEN": token };
+  if (provider === "bitbucket") return { Authorization: "Basic " + Buffer.from(token).toString("base64") };
+  return { Authorization: `Bearer ${token}`, "X-GitHub-Api-Version": "2022-11-28" };
+}
+
 function authToken() {
   const envTok = process.env.GH_TOKEN || process.env.GITHUB_TOKEN;
   if (envTok) return envTok;
@@ -245,12 +315,34 @@ async function doStepSummary(dir) {
 }
 
 async function doPrComment(dir) {
-  const token = authToken();
-  if (!token) {
-    console.error(chalk.red("pulse-notify: no GH_TOKEN/GITHUB_TOKEN and no stored git credential."));
+  const providerExplicit = argValue("--provider") || process.env.PULSE_NOTIFY_PROVIDER || null;
+  let provider = (providerExplicit || detectProvider() || "github").toLowerCase();
+  if (!providerExplicit && provider === "github") {
+    // Explicitness over guessing: an unrecognized origin host is an error, not
+    // a silent github assumption (tokens would leak to the wrong API host).
+    const url = gitRemoteUrl();
+    if (url && !/github\.com[:/]/.test(url) && !url.includes("gitlab") && !url.includes("bitbucket.org")) {
+      console.error(chalk.red(`pulse-notify: origin remote ${url.split("://")[1]?.split("/")[0] ?? url} is not github/gitlab/bitbucket — pass --provider explicitly`));
+      process.exit(2);
+    }
+  }
+  if (!PROVIDERS.includes(provider)) {
+    console.error(chalk.red(`pulse-notify: --provider must be one of ${PROVIDERS.join(", ")}`));
     process.exit(2);
   }
-  const slug = repoSlug();
+  let token = providerAuthToken(provider);
+  if (!token && provider === "github") token = authToken(); // github keeps the credential-helper fallback
+  if (!token) {
+    const envHint = provider === "github" ? "GH_TOKEN/GITHUB_TOKEN or the stored git credential" : provider === "gitlab" ? "GITLAB_TOKEN" : "BITBUCKET_TOKEN (as \"user:app-password\")";
+    console.error(chalk.red(`pulse-notify: no token for provider \"${provider}\" — set ${envHint}.`));
+    process.exit(2);
+  }
+  if (provider === "bitbucket" && !token.includes(":")) {
+    console.error(chalk.red('pulse-notify: BITBUCKET_TOKEN must be "user:app-password" (Basic auth needs both)'));
+    process.exit(2);
+  }
+  const headers = providerHeaders(provider, token);
+  const api = providerApi(provider);
   let pr = argValue("--pr");
   if (!pr) {
     const ref = process.env.GITHUB_REF_NAME || "";
@@ -266,11 +358,49 @@ async function doPrComment(dir) {
     console.error(chalk.red("pulse-notify: --pr <number> required outside Actions."));
     process.exit(2);
   } 
-  const api = `https://api.github.com/repos/${slug}`;
-  const headers = { Authorization: `Bearer ${token}`, "X-GitHub-Api-Version": "2022-11-28" };
   const marker = argValue("--marker") || MARKER_DEFAULT;
   const body = `${marker}\n${await briefTextForCli(dir)}`;
 
+  if (provider === "bitbucket") {
+    // Bitbucket: pagelen/values pagination; bodies are {content:{raw}};
+    // in-place edit requires the PR's current version hash.
+    const comments = [];
+    let page = 1;
+    for (;;) {
+      const res = curlJson(`${api}/pullrequests/${pr}/comments?pagelen=50&page=${page}`, { headers });
+      comments.push(...(res.values || []));
+      if (!res.next) break;
+      page++;
+    }
+    const hit = comments.find((c) => (c.content?.raw || "").trim().startsWith(marker));
+    if (hit) {
+      const cur = curlJson(`${api}/pullrequests/${pr}`, { headers });
+      curlJson(`${api}/pullrequests/comments/${hit.id}`, {
+        method: "PUT", headers,
+        body: { content: { raw: body }, version: cur.version },
+      });
+      console.log(chalk.green(`pulse-notify: updated Bitbucket PR #${pr} comment ${hit.id}`));
+    } else {
+      const created = curlJson(`${api}/pullrequests/${pr}/comments`, { method: "POST", headers, body: { content: { raw: body } } });
+      console.log(chalk.green(`pulse-notify: created Bitbucket PR #${pr} comment ${created.id || "(ok)"}`));
+    }
+    return;
+  }
+  if (provider === "gitlab") {
+    // GitLab: MR notes (100/page); update via PUT on the note id.
+    const notes = curlJson(`${api}/merge_requests/${pr}/notes?per_page=100`, { headers });
+    const arr = Array.isArray(notes) ? notes : notes.body || [];
+    const hit = arr.find((n) => (n.body || "").trim().startsWith(marker));
+    if (hit) {
+      curlJson(`${api}/merge_requests/${pr}/notes/${hit.id}`, { method: "PUT", headers, body: { body } });
+      console.log(chalk.green(`pulse-notify: updated GitLab MR !${pr} note ${hit.id}`));
+    } else {
+      const created = curlJson(`${api}/merge_requests/${pr}/notes`, { method: "POST", headers, body: { body } });
+      console.log(chalk.green(`pulse-notify: created GitLab MR !${pr} note ${created.id || "(ok)"}`));
+    }
+    return;
+  }
+  // github: issues comments (marker model unchanged)
   // Find an existing Pulse comment to update instead of spamming duplicates.
   // Match on the marker prefix alone — author "type" is "Bot" only for CI
   // tokens; user-credential comments have user.type "User". The marker is
