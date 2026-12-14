@@ -303,6 +303,7 @@ TOOLS = [
     {"name": "pulse_get_performance", "description": "Slowest tests and steps, total test time, retry-wasted time, duration trend watch."},
     {"name": "pulse_get_brief", "description": "Ready-to-paste standup brief; format arg: markdown (default) | slack | html."},
     {"name": "pulse_predict", "description": "Least-squares pass-rate projection over the trend window: improving/degrading/flat verdict, projected next 5 runs, breach-in-N when passRateFloor given (needs 3+ archived runs)."},
+    {"name": "pulse_quarantine_readiness", "description": "Tests misbehaving in minRuns+ consecutive archived runs (flaky attempts count bad; skipped breaks the streak). Feeds the pulse-notify --quarantine skip-hook emitter."},
 ]
 
 PROMPTS = [
@@ -729,6 +730,67 @@ def t_performance(report, args):
 
 
 
+
+
+def t_quarantine_readiness(report, args):
+    """Quarantine candidates: identities with a trailing N-run bad streak.
+
+    Streak semantics (JS parity): a recovered flake (outcome/status flaky,
+    even when the final status is passed) counts BAD — it burned an attempt.
+    A skipped run breaks the streak. Identity = titlePath + [`project`] tag.
+    """
+    try:
+        min_runs = int((args or {}).get("minRuns") or (args or {}).get("min_runs") or 2)
+    except (TypeError, ValueError):
+        min_runs = 2
+    min_runs = max(1, min_runs)
+
+    per_run = _load_history_runs()
+    streak: dict = {}
+    for r in per_run:
+        run_ts = (r.get("run") or {}).get("timestamp")
+        results = r.get("results") or []
+        for t in results:
+            st_raw = t.get("final_status") or t.get("status") or "unknown"
+            outcome = t.get("outcome")
+            is_flaky_attempt = outcome == "flaky" or st_raw == "flaky"
+            status = "flaky" if is_flaky_attempt else st_raw
+            key_parts = [t.get("name") or ""]
+            proj = (t.get("browser") or t.get("projectName") or "").strip()
+            identity = t.get("name") or ""
+            if proj:
+                identity = f"{identity} [{proj}]"
+            rec = streak.setdefault(identity, {"badStreak": 0, "lastGood": None, "sampleName": t.get("name") or ""})
+            if status in ("failed", "flaky", "timedout"):
+                rec["badStreak"] += 1
+            elif status == "passed":
+                rec["badStreak"] = 0
+                rec["lastGood"] = run_ts
+            elif status == "skipped":
+                rec["badStreak"] = 0
+
+    candidates = [
+        {
+            "identity": ident,
+            "name": rec["sampleName"],
+            "consecutiveBadRuns": rec["badStreak"],
+            "lastPassed": rec["lastGood"],
+        }
+        for ident, rec in streak.items()
+        if rec["badStreak"] >= min_runs
+    ]
+    candidates.sort(key=lambda c: -c["consecutiveBadRuns"])
+    return {
+        "windowRuns": len(per_run),
+        "minRuns": min_runs,
+        "candidates": candidates,
+        "count": len(candidates),
+        "hint": (
+            f"These test(s) misbehaved in {min_runs}+ consecutive archived runs — candidates for quarantine while triaging."
+            if candidates else "No identity crossed the quarantine threshold in this window."
+        ),
+    }
+
 def t_predict(report, args):
     """Least-squares pass-rate projection across the window (JS parity).
 
@@ -1011,6 +1073,7 @@ TOOL_FUNCS = {
     "pulse_get_performance": t_performance,
     "pulse_get_brief": t_brief,
     "pulse_predict": t_predict,
+    "pulse_quarantine_readiness": t_quarantine_readiness,
 }
 
 # ---------------------------------------------------------------- JSON-RPC stdio

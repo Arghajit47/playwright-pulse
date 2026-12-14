@@ -54,9 +54,19 @@ def _parse_args(argv: list[str] | None) -> dict[str, str | bool]:
                 return args[i + 1]
         return None
 
+    # --annotations/--quarantine are explicit modes: flag presence clears any
+    # ambient PULSE_WEBHOOK_URL (an empty env value must not hijack them).
+    webhook_url = arg_value("--webhook-url") or os.environ.get("PULSE_WEBHOOK_URL") or ""
+    if "--annotations" in args or "--quarantine" in args:
+        webhook_url = ""
     return {
         "step_summary": "--step-summary" in args,
         "pr_comment": "--pr-comment" in args,
+        "quarantine": "--quarantine" in args,
+        "annotations": "--annotations" in args,
+        "quarantine_min_runs": arg_value("--quarantine-min-runs") or os.environ.get("PULSE_QUARANTINE_MIN_RUNS") or "2",
+        "fail_on_quarantine": "--fail-on-quarantine" in args,
+        "webhook_url": webhook_url,
         "pr": arg_value("--pr"),
         "outputdir": arg_value("--outputDir") or arg_value("-o"),
         "marker": arg_value("--marker") or MARKER_DEFAULT,
@@ -279,8 +289,75 @@ def _pr_comment(dir_: str | None, pr: str | None, marker: str, provider: str | N
             console.print(f"[green]pulse-notify: created PR #{pr} comment {created.get('id', '(ok)')}[/green]")
 
 
+
+# ---- quarantine emitter ------------------------------------------------------
+# Tests misbehaving N consecutive runs get a ready-to-apply skip fixture.
+# Advisory by default; --fail-on-quarantine exits 1 for CI-post flows.
+
+def _quarantine(output_dir: str | None, min_runs_raw: str | bool, fail_on: str | bool) -> None:
+    try:
+        min_runs = int(str(min_runs_raw))
+    except (TypeError, ValueError):
+        min_runs = -1
+    if min_runs < 1:
+        console.print("[bold red]pulse-notify: --quarantine-min-runs needs a positive integer[/bold red]")
+        sys.exit(2)
+    q = _readiness_for_dir(output_dir or str(_mcp_output_dir()), min_runs)
+    if q["count"] == 0:
+        console.print("[green]pulse-notify: no quarantine candidates — no test crossed the consecutive-bad threshold[/green]")
+        return
+    cands = q["candidates"]
+    entries = ",\n    ".join(
+        f"{json.dumps(c['identity'])},  # {c['consecutiveBadRuns']} consecutive bad runs; last passed: {c['lastPassed'] or 'never in window'}"
+        for c in cands
+    )
+    print("# 🔒 Quarantine candidates")
+    print()
+    print(f"{q['count']} test(s) misbehaved in {q['minRuns']}+ consecutive runs (window: {q['windowRuns']}). Flake is not a one-off — quarantine while triaging:")
+    print()
+    print("# conftest.py — Pulse quarantine (generated; remove entries as they pass 3+ runs)")
+    print("import pytest")
+    print()
+    print("QUARANTINED = {")
+    print("    " + entries + ",")
+    print("}")
+    print()
+    print("@pytest.fixture(autouse=True)")
+    print("def _pulse_quarantine(request):")
+    print("    \"\"\"Skip quarantined tests by name match (titlePath + [project]).\"\"\"")
+    print("    ident = request.node.name")
+    print("    if ident in QUARANTINED or any(ident in q for q in QUARANTINED):")
+    print("        pytest.skip(\"Quarantined: recurring flake — see Pulse brief\")")
+    print()
+    worst = cands[0]["name"].strip()
+    print(f"Reproduce the worst offender first: pytest -k {json.dumps(worst)}")
+    print()
+    print("_Remove entries as they pass 3+ consecutive runs — pulse_quarantine_readiness shows the streak decay._")
+    if fail_on:
+        console.print(f"[yellow]pulse-notify: {q['count']} quarantine candidate(s) — exiting 1 (--fail-on-quarantine)[/yellow]")
+        sys.exit(1)
+
+
+def _mcp_output_dir() -> str:
+    import pytest_pulse.mcp_server as m
+    return str(m.OUTPUT_DIR)
+
+
+def _readiness_for_dir(dir_: str, min_runs: int) -> dict:
+    """Run t_quarantine_readiness against an explicit dir (scoped override)."""
+    import pytest_pulse.mcp_server as m
+    orig = m.OUTPUT_DIR
+    m.OUTPUT_DIR = Path(dir_).expanduser().resolve()
+    try:
+        return m.t_quarantine_readiness({}, {"minRuns": min_runs})
+    finally:
+        m.OUTPUT_DIR = orig
+
 def main(argv: list[str] | None = None) -> None:
     a = _parse_args(argv)
+    if a["quarantine"]:
+        _quarantine(a["outputdir"], a["quarantine_min_runs"], a["fail_on_quarantine"])
+        return
     if a["step_summary"]:
         _step_summary(a["outputdir"])
         return
