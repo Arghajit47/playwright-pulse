@@ -213,12 +213,27 @@ def generate_trend_cli(argv=None) -> None:
     )
     p.add_argument("--outputDir", "-o", dest="output_dir", default=None)
     p.add_argument("--max-history", dest="max_history", type=int, default=15)
+    p.add_argument("--branch", dest="branch", default=None,
+                   help="tag this archive with a branch name (default: run.branch or PULSE_BRANCH/GITHUB_HEAD_REF/GIT_BRANCH)")
+    p.add_argument("--prune", dest="prune", default=None, metavar="Nd",
+                   help="age-based pruning: delete archives older than N days (overrides the count-based keep-15)")
+    p.add_argument("--export", dest="export", default=None, choices=["csv", "json"],
+                   help="write a standup table pulse-trends.csv|json next to the history dir")
     args = p.parse_args(argv)
     animate()
     output_dir, output_file = _resolve_dirs(args)
 
     from .merge_reports import archive_trend
-    archive_trend(output_dir, output_file, max_history=args.max_history)
+    archive_trend(
+        output_dir,
+        output_file,
+        max_history=args.max_history,
+        branch=args.branch,
+        prune_days=args.prune,
+    )
+    if args.export:
+        from .pulse_trends_export import export_trends
+        export_trends(output_dir, fmt=args.export)
 
 
 # ── Shared stat printer ─────────────────────────────────────────────────────────

@@ -301,7 +301,8 @@ TOOLS = [
     {"name": "pulse_diagnose", "description": "One-call triage for a failed test: error evidence, retry drift, cross-run recurrence, trace evidence."},
     {"name": "pulse_compare_runs", "description": "Diff latest run vs previous history run: newly broken, fixed, still-broken tests."},
     {"name": "pulse_get_performance", "description": "Slowest tests and steps, total test time, retry-wasted time, duration trend watch."},
-    {"name": "pulse_get_brief", "description": "Ready-to-paste markdown standup brief of the run."},
+    {"name": "pulse_get_brief", "description": "Ready-to-paste standup brief; format arg: markdown (default) | slack | html."},
+    {"name": "pulse_predict", "description": "Least-squares pass-rate projection over the trend window: improving/degrading/flat verdict, projected next 5 runs, breach-in-N when passRateFloor given (needs 3+ archived runs)."},
 ]
 
 PROMPTS = [
@@ -530,9 +531,14 @@ def t_trends(report, args):
     flaky_tests = []
     total_outcome_obs = 0
     total_failed_obs = 0
+    weighted_penalty = 0.0
     for key, a in appearance.items():
         total_outcome_obs += a["total"]
         total_failed_obs += a["failed"] + a["flaky"]
+        # Stability penalty: failed = 1.0, flaky = 0.5 (item 18: weighted
+        # parity with the JS 0.3.6 formula — a recovered flake costs half a
+        # hard failure).
+        weighted_penalty += a["failed"] * 1.0 + a["flaky"] * 0.5
         if a["total"] >= 2 and (a["failed"] > 0 or a["flaky"] > 0) and a["ok"] > 0:
             flaky_tests.append({
                 "name": a["sample"],
@@ -544,10 +550,10 @@ def t_trends(report, args):
             })
     flaky_tests.sort(key=lambda x: -x["flakeRatePercent"])
 
-    # Run-level stability score (0–100): instability = 1 per failed + 1 per flaky
-    # observation share; window-observable (matches the JS implementation).
+    # Run-level stability score (0–100): penalty = 1 per failed + 0.5 per flaky
+    # observation (weighted, matching the JS 0.3.6 formula — item 18 fix).
     stability_score = (
-        max(0, round((1 - min(1, total_failed_obs / total_outcome_obs)) * 100))
+        max(0, round((1 - min(1, weighted_penalty / total_outcome_obs)) * 100))
         if total_outcome_obs else None
     )
 
@@ -574,11 +580,50 @@ def t_trends(report, args):
             "netStatusChange": (last.get("failed") or 0) - (first.get("failed") or 0),
         }
 
+    # ---- groupBy (browser|group): worst-first slices w/ pass rate ----
+    group_by = (args or {}).get("groupBy")
+    groups = None
+    if group_by in ("browser", "group"):
+        gmap: dict = {}
+        for h in runs:
+            for t in h.get("results", []):
+                g = t.get("browser") if group_by == "browser" else (t.get("group") or t.get("suiteName") or "ungrouped")
+                gmap.setdefault(g, {"pass": 0, "total": 0})
+        for t in report.get("results", []):
+            g = t.get("browser") if group_by == "browser" else (t.get("group") or t.get("suiteName") or "ungrouped")
+            if g not in gmap:
+                continue
+            st = t.get("final_status") or t.get("status")
+            gmap[g]["total"] += 1
+            if st in ("passed", "flaky"):
+                gmap[g]["pass"] += 1
+        groups = [
+            {"group": g, "passRatePercent": round(v["pass"] / v["total"] * 1000) / 10, "tests": v["total"]}
+            for g, v in sorted(gmap.items(), key=lambda kv: (kv[1]["pass"] / max(kv[1]["total"], 1)))
+            if v["total"] > 0
+        ]
+
+    # ---- anomaly: z-score on the latest run's failure share vs window ----
+    anomaly = None
+    if len(out_runs) >= 4:
+        shares = [(r["failed"] / r["total"]) if r.get("total") else 0.0 for r in out_runs]
+        latest = shares[-1]
+        hist = shares[:-1]
+        mean = sum(hist) / len(hist)
+        var = sum((x - mean) ** 2 for x in hist) / len(hist)
+        sd = var ** 0.5
+        z = (latest - mean) / sd if sd > 0 else 0.0
+        severity = "alert" if abs(z) >= 3 else ("watch" if abs(z) >= 2 else None)
+        if severity:
+            anomaly = {"z": round(z, 2), "severity": severity}
+
     return {"historyRuns": len(all_runs), "windowRuns": len(out_runs), "runs": out_runs,
             "stabilityScore": stability_score,
             "flakyTests": flaky_tests[:20],
             "failureLedger": ledger,
             "newlyBrokenInLatestRun": newly_broken,
+            "groups": groups,
+            "anomaly": anomaly,
             "hint": "Some tests newly broke in the latest run — prime candidates for triage." if newly_broken else None}
 
 def _newly_broken(report, runs):
@@ -682,6 +727,81 @@ def t_performance(report, args):
             "retryWastedMs": retry_wasted,
             "slowestTests": tests[:10], "slowestSteps": steps, "durationTrendWatch": []}
 
+
+
+def t_predict(report, args):
+    """Least-squares pass-rate projection across the window (JS parity).
+
+    Verdict order: degrading > improving > flat. Flat data never projects a
+    breach — a flat 85% series with a 90% floor is 'flat, below floor', not a
+    breach prediction (JS wave-4 lesson: slope from noise mislabels verdicts).
+    """
+    runs_arg = (args or {}).get("runs")
+    try:
+        window = min(max(int(runs_arg), 3), 15) if runs_arg else 10
+    except (TypeError, ValueError):
+        window = 10
+    floor_raw = (args or {}).get("passRateFloor")
+    try:
+        floor = float(floor_raw) if floor_raw is not None else None
+    except (TypeError, ValueError):
+        floor = None
+
+    all_runs = _load_history_runs()
+    window_runs = all_runs[-window:]
+    series = []
+    for h in window_runs:
+        r = h.get("run", h)
+        total = r.get("totalTests") or 0
+        passed = r.get("passed") or 0
+        series.append(round((passed / total * 1000) / 10, 1) if total else None)
+    cur = t_summary(report)
+    total = cur.get("totalTests") or 0
+    series.append(round((cur.get("passed", 0) / total * 1000) / 10, 1) if total else None)
+    pts = [(i, v) for i, v in enumerate(series) if v is not None]
+    if len(pts) < 3:
+        return {"verdict": "insufficient-history", "windowRuns": len(pts),
+                "hint": "Need 3+ runs with totals before projecting."}
+
+    n = len(pts)
+    xs = list(range(n))
+    ys = [v for _, v in pts]
+    x_mean = (n - 1) / 2
+    y_mean = sum(ys) / n
+    denom = sum((x - x_mean) ** 2 for x in xs) or 1
+    slope = sum((xs[i] - x_mean) * (ys[i] - y_mean) for i in range(n)) / denom
+    intercept = y_mean - slope * x_mean
+
+    if slope < -0.5:
+        verdict = "degrading"
+    elif slope > 0.5:
+        verdict = "improving"
+    else:
+        verdict = "flat"
+
+    breach_in = None
+    projected = [round(intercept + slope * x, 1) for x in range(n, n + 5)]
+    if verdict == "degrading" and floor is not None and slope < 0:
+        for i, v in enumerate(projected):
+            if v < floor:
+                breach_in = i + 1
+                break
+
+    return {
+        "verdict": verdict,
+        "slopePerRun": round(slope, 2),
+        "currentPassRate": ys[-1],
+        "projectedNext5": projected,
+        "passRateFloor": floor,
+        "breachInRuns": breach_in,
+        "hint": (
+            f"Pass rate degrading at {slope:.2f}%/run — breaches the {floor}% floor in ~{breach_in} run(s)."
+            if breach_in else
+            (f"Flat series — no projection from noise even though current {ys[-1]}% sits {'below' if floor and ys[-1] < floor else 'above'} your floor."
+             if verdict == "flat" and floor is not None else None)
+        ),
+    }
+
 def t_brief(report, args):
     s = t_summary(report)
     # One-snapshot window data for the headline (stability) + comparison below.
@@ -729,8 +849,40 @@ def t_brief(report, args):
         lines.append("1. All green — consider archiving this run and keeping an eye on pulse_get_performance's duration watch.")
         if flaky_tests:
             lines.append(f"2. Flaky watch: {flaky_tests[0]['name']} misbehaved {flaky_tests[0]['flakeRatePercent']}% of its recent runs — fix before it blocks someone.")
-    return {"format": "markdown", "text": "\n".join(lines),
-            "hint": "Ready to paste into Slack/email."}
+    text = "\n".join(lines)
+    fmt = ((args or {}).get("format") or "markdown").lower()
+    if fmt in ("md", "markdown"):
+        return {"format": "markdown", "text": text, "hint": "Ready to paste into Slack/email."}
+    if fmt == "slack":
+        # mrkdwn: headings -> *bold*, code ticks stay
+        slack = []
+        for ln in text.splitlines():
+            if ln.startswith("# "):
+                ln = "*" + ln[2:].strip() + "*"
+            elif ln.startswith("## "):
+                ln = "*" + ln[3:].strip() + "*"
+            slack.append(ln)
+        return {"format": "slack", "text": "\n".join(slack), "hint": "mrkdwn for Slack blocks."}
+    if fmt == "html":
+        import html as _html
+
+        def esc(v):
+            return _html.escape(v, quote=False)
+
+        parts = []
+        for ln in text.splitlines():
+            if not ln.strip():
+                continue
+            if ln.startswith("## "):
+                parts.append(f"<h2>{esc(ln[3:])}</h2>")
+            elif ln.startswith("# "):
+                parts.append(f"<h1>{esc(ln[2:])}</h1>")
+            elif ln.startswith("- "):
+                parts.append(f"<li>{esc(ln[2:])}</li>")
+            else:
+                parts.append(f"<p>{esc(ln)}</p>")
+        return {"format": "html", "text": "<!doctype html><html><body>" + "\n".join(parts) + "</body></html>"}
+    raise ValueError(f"Unknown brief format {fmt!r} (markdown|slack|html)")
 
 
 def brief_text_for_cli(output_dir=None) -> str:
@@ -770,6 +922,7 @@ TOOL_FUNCS = {
     "pulse_compare_runs": t_compare_runs,
     "pulse_get_performance": t_performance,
     "pulse_get_brief": t_brief,
+    "pulse_predict": t_predict,
 }
 
 # ---------------------------------------------------------------- JSON-RPC stdio

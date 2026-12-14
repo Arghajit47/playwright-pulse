@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import time
 import uuid
@@ -236,7 +237,13 @@ def merge_shard_files(
 
 # ── Trend archiving ────────────────────────────────────────────────────────────
 
-def archive_trend(output_dir: str, output_file: str = DEFAULT_OUTPUT_FILE, max_history: int = 15) -> None:
+def archive_trend(
+    output_dir: str,
+    output_file: str = DEFAULT_OUTPUT_FILE,
+    max_history: int = 15,
+    branch: str | None = None,
+    prune_days: str | None = None,
+) -> None:
     """Copy the current run JSON into a *history/* sub-directory for trend analysis."""
     base_real = os.path.realpath(output_dir)
     src = _safe_join(base_real, os.path.basename(output_file))
@@ -263,16 +270,55 @@ def archive_trend(output_dir: str, output_file: str = DEFAULT_OUTPUT_FILE, max_h
         console.print(f"[bold blue]PulseReport:[/bold blue] Cannot read {src}: {exc}")
         return
 
-    dest = _safe_join(history_dir, f"trend-{ts_ms}.json")
-    shutil.copy2(src, dest)
-    console.print(f"[bold blue]PulseReport:[/bold blue] Archived trend → {dest}")
+    # Branch tagging (--branch flag > run.branch > env chain, mirroring the JS
+    # generate-trend): archives carry run.branch so --baseline-branch can
+    # filter the baseline pool. Legacy tagless archives stay valid.
+    archive_branch = (
+        branch
+        or (data.get("run") or {}).get("branch")
+        or os.environ.get("PULSE_BRANCH")
+        or os.environ.get("GITHUB_HEAD_REF")
+        or os.environ.get("GIT_BRANCH")
+    )
+    if archive_branch and isinstance(data.get("run"), dict):
+        data["run"]["branch"] = archive_branch
+        with open(src, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2, ensure_ascii=False)
 
-    # Prune old history files
+    dest = _safe_join(history_dir, f"trend-{ts_ms}.json")
+    if branch and isinstance(data.get("run"), dict):
+        with open(dest, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2, ensure_ascii=False)
+    else:
+        shutil.copy2(src, dest)
+    console.print(f"[bold blue]PulseReport:[/bold blue] Archived trend → {dest}"
+                  + (f" (branch: {archive_branch})" if archive_branch else ""))
+
+    # Prune old history files. --prune <Nd> overrides the count-based keep-N:
+    # age-based deletion for retention windows ("keep 90 days", not "keep 15").
     history_files = sorted(
         [f for f in os.listdir(history_dir) if f.startswith("trend-") and f.endswith(".json")],
         key=lambda f: _trend_ts(f),
     )
-    if len(history_files) > max_history:
+    pruned = 0
+    if prune_days:
+        m = re.match(r"^(\d+)d$", str(prune_days).strip())
+        if not m:
+            console.print(f"[bold blue]PulseReport:[/bold blue] --prune expects <Nd> (e.g. 90d), got {prune_days!r} — skipping prune.")
+        else:
+            cutoff_ms = int(time.time() * 1000) - int(m.group(1)) * 86400_000
+            for fname in history_files:
+                if _trend_ts(fname) < cutoff_ms:
+                    try:
+                        os.unlink(_safe_join(history_dir, fname))
+                        pruned += 1
+                    except OSError:
+                        pass
+            if pruned:
+                console.print(f"[bold blue]PulseReport:[/bold blue] Pruned {pruned} archive(s) older than {prune_days}.")
+            else:
+                console.print(f"[bold blue]PulseReport:[/bold blue] No archives older than {prune_days} — nothing pruned.")
+    elif len(history_files) > max_history:
         to_delete = history_files[: len(history_files) - max_history]
         for fname in to_delete:
             try:

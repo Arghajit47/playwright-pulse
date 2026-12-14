@@ -134,6 +134,7 @@ class TestRun:
     flaky: int
     duration: float          # milliseconds
     environment: Optional[Union[EnvDetails, List[EnvDetails]]] = None
+    branch: Optional[str] = None  # git branch (PULSE_BRANCH > GITHUB_HEAD_REF > GIT_BRANCH); per-branch baselines
 
 
 @dataclass

@@ -700,6 +700,12 @@ class PulseReporter:
             passed=summary["passed"],
             failed=summary["failed"],
             skipped=summary["skipped"],
+            branch=(
+                os.environ.get("PULSE_BRANCH")
+                or os.environ.get("GITHUB_HEAD_REF")
+                or os.environ.get("GIT_BRANCH")
+                or None
+            ),  # branch metadata for per-branch baselines
             flaky=summary["flaky"],
             duration=summary["duration"],
             environment=env,
