@@ -272,7 +272,8 @@ def archive_trend(
 
     # Branch tagging (--branch flag > run.branch > env chain, mirroring the JS
     # generate-trend): archives carry run.branch so --baseline-branch can
-    # filter the baseline pool. Legacy tagless archives stay valid.
+    # filter the baseline pool. Legacy tagless archives stay valid. The user's
+    # report file is left untouched — the archive carries the tag.
     archive_branch = (
         branch
         or (data.get("run") or {}).get("branch")
@@ -282,15 +283,10 @@ def archive_trend(
     )
     if archive_branch and isinstance(data.get("run"), dict):
         data["run"]["branch"] = archive_branch
-        with open(src, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, indent=2, ensure_ascii=False)
 
     dest = _safe_join(history_dir, f"trend-{ts_ms}.json")
-    if branch and isinstance(data.get("run"), dict):
-        with open(dest, "w", encoding="utf-8") as fh:
-            json.dump(data, fh, indent=2, ensure_ascii=False)
-    else:
-        shutil.copy2(src, dest)
+    with open(dest, "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2, ensure_ascii=False)
     console.print(f"[bold blue]PulseReport:[/bold blue] Archived trend → {dest}"
                   + (f" (branch: {archive_branch})" if archive_branch else ""))
 

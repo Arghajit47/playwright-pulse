@@ -122,8 +122,10 @@ def main(argv=None) -> None:
         console.print(f"[dim]  policy: {policy_file}[/dim]")
 
     def policy_value(flag: str):
-        key = flag.lstrip("-").replace("-", "_")
-        return policy.get(key)
+        # kebab-case flag -> camelCase policy key (JS parity: --max-flaky -> maxFlaky)
+        kebab = flag.lstrip("-")
+        camel = re.sub(r"-([a-z])", lambda m: m.group(1).upper(), kebab)
+        return policy.get(camel)
 
     # flags > file: an explicit flag wins; else policy; else argparse default.
     # Explicitness is judged by argparse itself (defaults were registered as
