@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 import base64
 import os
 import re
@@ -67,6 +68,7 @@ def _parse_args(argv: list[str] | None) -> dict[str, str | bool]:
         "quarantine_min_runs": arg_value("--quarantine-min-runs") or os.environ.get("PULSE_QUARANTINE_MIN_RUNS") or "2",
         "fail_on_quarantine": "--fail-on-quarantine" in args,
         "webhook_url": webhook_url,
+        "webhook_template": arg_value("--webhook-template") or os.environ.get("PULSE_WEBHOOK_TEMPLATE") or "json",
         "pr": arg_value("--pr"),
         "outputdir": arg_value("--outputDir") or arg_value("-o"),
         "marker": arg_value("--marker") or MARKER_DEFAULT,
@@ -290,6 +292,116 @@ def _pr_comment(dir_: str | None, pr: str | None, marker: str, provider: str | N
 
 
 
+
+
+# ---- annotations (::error workflow commands) ---------------------------------
+# GitHub renders these as file annotations on the PR/commit — no app token.
+
+WEBHOOK_CAPS = {"slack": 3000, "discord": 2000, "teams": 28000, "json": 60000}
+
+
+def _esc_prop(v: str) -> str:
+    return (str(v).replace("%", "%25").replace("\r", "%0D")
+            .replace("\n", "%0A").replace(":", "%3A").replace(",", "%2C"))
+
+
+def _esc_data(v: str) -> str:
+    return str(v).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def _resolve_report_file(output_dir: str | None) -> str:
+    """Configured outputFile aware (pytest.ini --pulse-output-file / default)."""
+    base = Path(output_dir or os.environ.get("PULSE_REPORT_DIR") or ".").expanduser()
+    # PY reporter writes playwright-pulse-report.json under the output dir;
+    # a pytest.ini may override via --pulse-output-file=...
+    name = "playwright-pulse-report.json"
+    ini = Path.cwd() / "pytest.ini"
+    try:
+        m = re.search(r"--pulse-output-file\s*=\s*([^\s\"']+)", ini.read_text(encoding="utf-8", errors="replace"))
+        if m:
+            name = m.group(1).strip("\"'")
+    except OSError:
+        pass
+    return str(base / name)
+
+
+def _annotations(output_dir: str | None) -> None:
+    report_path = _resolve_report_file(output_dir)
+    try:
+        with open(report_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, json.JSONDecodeError) as e:
+        console.print(f"[bold red]pulse-notify: cannot read report at {report_path}: {e}[/bold red]")
+        sys.exit(2)
+    bad = [t for t in data.get("results") or []
+           if (t.get("final_status") or t.get("status")) in ("failed", "flaky")]
+    for t in bad:
+        st = t.get("final_status") or t.get("status")
+        file_ = _esc_prop(t.get("spec_file") or "unknown.spec")
+        title = _esc_prop(f"Pulse {st}")
+        name_flat = " ".join(str(t.get("name") or "").split())[:180]
+        msg_first = str(t.get("errorMessage") or "").splitlines()[0][:160] if t.get("errorMessage") else ""
+        msg = f"{st.upper()}: {name_flat}" + (f" — {msg_first}" if msg_first else "")
+        print(f"::error file={file_},line=1,title={title}::{_esc_data(msg)}")
+    if not bad:
+        console.print("[green]pulse-notify: no failed/flaky tests — no annotations to emit[/green]")
+
+
+# ---- generic webhook emitter ---------------------------------------------------
+# One hardened outbound path, four body shapes; URL never echoed on failure.
+
+def _clamp_for(template: str, text: str) -> str:
+    cap = WEBHOOK_CAPS.get(template, WEBHOOK_CAPS["json"])
+    limit = max(cap - 300, 500)
+    if len(text) <= limit:
+        return text
+    return text[: limit - 20] + "\n… [truncated to fit the provider payload cap]"
+
+
+def _webhook_body(template: str, raw_text: str) -> dict:
+    text = _clamp_for(template, raw_text)
+    now = datetime.now(timezone.utc).isoformat()
+    if template == "slack":
+        return {"text": _clamp_for(template, "Pulse test run brief"),
+                "blocks": [{"type": "section", "text": {"type": "mrkdwn", "text": text}}]}
+    if template == "discord":
+        return {"content": text}
+    if template == "teams":
+        return {"type": "message",
+                "attachments": [{"contentType": "application/vnd.microsoft.card.thumbnail",
+                                 "content": {"title": "Pulse test run brief", "text": text}}]}
+    return {"text": text, "source": "pulse-notify", "template": "json", "ts": now}
+
+
+def _webhook(url: str, template: str, output_dir: str | None) -> None:
+    if not url:
+        console.print("[bold red]pulse-notify: --webhook-url requires a URL operand (or set PULSE_WEBHOOK_URL)[/bold red]")
+        sys.exit(2)
+    if not re.match(r"^https?://", url, re.I):
+        console.print("[bold red]pulse-notify: webhook URL must start with http:// or https://[/bold red]")
+        sys.exit(2)
+    allowed = ("json", "slack", "discord", "teams")
+    if template not in allowed:
+        console.print(f"[bold red]pulse-notify: --webhook-template must be one of {', '.join(allowed)}[/bold red]")
+        sys.exit(2)
+    text = _brief_text(output_dir)
+    body = _webhook_body(template, text)
+    cmd = ["curl", "-s", "--fail-with-body", "-w", "\n%{http_code}", "-X", "POST",
+           "-H", "Content-Type: application/json", "--data", json.dumps(body), url]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        if proc.returncode != 0:
+            raise RuntimeError(proc.returncode)
+        lines = proc.stdout.strip().splitlines()
+        http_status = int(lines.pop())
+    except (RuntimeError, ValueError, subprocess.TimeoutExpired):
+        console.print(f"[bold red]pulse-notify: webhook delivery failed (network) — template {template}[/bold red]")
+        sys.exit(2)
+    if not (200 <= http_status < 300):
+        console.print(f"[bold red]pulse-notify: webhook rejected with HTTP {http_status} — check the endpoint ({template} body shape)[/bold red]")
+        sys.exit(2)
+    console.print(f"[green]pulse-notify: brief delivered via webhook ({template}) — HTTP {http_status}[/green]")
+
 # ---- quarantine emitter ------------------------------------------------------
 # Tests misbehaving N consecutive runs get a ready-to-apply skip fixture.
 # Advisory by default; --fail-on-quarantine exits 1 for CI-post flows.
@@ -357,6 +469,13 @@ def main(argv: list[str] | None = None) -> None:
     a = _parse_args(argv)
     if a["quarantine"]:
         _quarantine(a["outputdir"], a["quarantine_min_runs"], a["fail_on_quarantine"])
+        return
+    if a["annotations"]:
+        _annotations(a["outputdir"])
+        return
+    if a["webhook_url"]:
+        template = str(a.get("webhook_template") or "json").lower()
+        _webhook(a["webhook_url"], template, a["outputdir"])
         return
     if a["step_summary"]:
         _step_summary(a["outputdir"])
