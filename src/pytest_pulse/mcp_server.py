@@ -802,6 +802,78 @@ def t_predict(report, args):
         ),
     }
 
+
+
+# ── Owner routing (CODEOWNERS, JS parity) ─────────────────────────────────────
+# Repo-relative spec paths (reporter contract) make substring anchors safe.
+
+_CODEOWNERS_CACHE = {"path": None, "mtime": None, "rules": []}
+
+
+def parse_codeowners(text: str) -> list:
+    rules = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        rules.append({"pattern": parts[0], "owners": parts[1:]})
+    return rules  # file order; LAST match wins at lookup time
+
+
+def owner_pattern_matches(pattern: str, file_path: str) -> bool:
+    # Forms: exact path, dir/ (any depth), single-* globs. Leading "/" is
+    # repo-root anchoring — reports already store repo-relative paths, so the
+    # slash is stripped and prefix logic does the rest.
+    pat = pattern.lstrip("/")
+    starred = "*" in pat
+    p = pat[:-1] if pat.endswith("/") else pat
+    if starred:
+        rx = "^" + ".*".join(re.escape(seg) for seg in p.split("*")) + "$"
+        return re.match(rx, file_path) is not None
+    if pattern.endswith("/"):
+        return file_path.startswith(p + "/") or ("/" + p + "/") in file_path
+    return file_path.startswith(p) or ("/" + p) in file_path
+
+
+def owners_for_file(rules: list, file_path: str):
+    owners = None
+    for r in rules:
+        if owner_pattern_matches(r["pattern"], file_path):
+            owners = r["owners"]
+    return owners  # last match wins; None = unowned
+
+
+def resolve_owners(report_dir, test):
+    """CODEOWNERS for a test row (mtime-cached per process)."""
+    import os as _os
+    candidates = [
+        _os.path.join(report_dir, ".github", "CODEOWNERS"),
+        _os.path.join(_os.path.dirname(report_dir.rstrip("/") or "."), ".github", "CODEOWNERS"),
+        _os.path.join(report_dir, "docs", "CODEOWNERS"),
+        _os.path.join(report_dir, "CODEOWNERS"),
+        ".github/CODEOWNERS",  # repo-root fallback when report dir != repo root
+    ]
+    key = test.get("spec_file") or test.get("name") or ""
+    if not key:
+        return None
+    for c in candidates:
+        try:
+            st = _os.stat(c)
+            if not (st.st_mode & 0o170000) == 0o100000:  # regular file
+                continue
+        except OSError:
+            continue
+        if _CODEOWNERS_CACHE["path"] != c or _CODEOWNERS_CACHE["mtime"] != st.st_mtime:
+            with open(c, "r", encoding="utf-8") as fh:
+                _CODEOWNERS_CACHE.update(path=c, mtime=st.st_mtime, rules=parse_codeowners(fh.read()))
+        owners = owners_for_file(_CODEOWNERS_CACHE["rules"], key)
+        if owners:
+            return owners
+    return None
+
 def t_brief(report, args):
     s = t_summary(report)
     # One-snapshot window data for the headline (stability) + comparison below.
@@ -834,6 +906,22 @@ def t_brief(report, args):
             if hint:
                 lines.append(f"  ↳ {hint}")
         lines.append("")
+        # Owner routing: CODEOWNERS last-match-wins on the spec file. Failed
+        # tests grouped per owner so PR comments @-mention directly.
+        dir_ = (args or {}).get("_dir") or "."
+        by_owner: dict = {}
+        for t in report.get("results") or []:
+            if (t.get("final_status") or t.get("status")) != "failed":
+                continue
+            owners = resolve_owners(dir_, t)
+            key = " ".join(owners) if owners else "(unowned)"
+            by_owner.setdefault(key, []).append(t.get("name") or t.get("id") or "?")
+        if by_owner:
+            lines += ["## Failure owners", ""]
+            for owner, tests in by_owner.items():
+                shown = ", ".join(tests[:3]) + (", …" if len(tests) > 3 else "")
+                lines.append(f"- {owner}: {len(tests)} broken — {shown}")
+            lines.append("")
         if window.get("newlyBrokenInLatestRun"):
             lines.append("## What changed vs last run")
             nb = window["newlyBrokenInLatestRun"]
