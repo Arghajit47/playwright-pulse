@@ -15,7 +15,7 @@ branch). Commit refs added per wave; ticks only after live verification.
 
 ## MCP surface
 
-- [x] **Resources** — `pulse://summary/latest`, `pulse://runs/latest`, `pulse://trends/recent`, `pulse://report/current`, `pulse://trace/<testId>`; unknown URI → -32002. (fda3061; archive-mutation push notifications remain JS-side only)
+- [x] **Resources** — `pulse://summary/latest`, `pulse://runs/latest`, `pulse://trends/recent`, `pulse://report/current`, `pulse://trace/<testId>`; unknown URI → -32002. Archive-mutation push: watcher sweeps history/ (mtime:size identity) → `notifications/resources/updated` on every SSE client (86add39).
 - [x] **`pulse_get_trends` groupBy + anomaly** — trends sliced by browser/group with worst-first pass rate; z-score failure-share anomaly (|z|≥2 watch, ≥3 alert). (Chrome 80% slice verified)
 - [x] **`pulse_predict`** — least-squares pass-rate fit, breach-in-N-runs when `passRateFloor` given; honest degrading>flat verdicts. (-8.33%/run, breach-in-1 @ floor 95)
 - [x] **`pulse_get_brief` format md|slack|html** — one formatter, three skins (bogus format → clean tool error).
@@ -31,13 +31,13 @@ branch). Commit refs added per wave; ticks only after live verification.
 
 ## Trends & analytics
 
-- [x] **Export** — `generate-trend --export csv|json` standup table (PNG deliberately skipped — zero-dep, needs a renderer dep).
+- [x] **Export** — `generate-trend --export csv|json|png` standup table + pass-rate PNG chart (zero-dep stdlib zlib PNG writer, 95/80% color bands; gap-fix 86add39).
 - [x] **History compaction** — `generate-trend --prune <Nd>` age-based deletion (overrides the count-based keep-15); bad operand rejected.
 
 ## Infra/ops
 
 - [x] **Report hosting** — `pulse-publish --branch gh-pages` (orphan worktree pusher, orphan-reuse idempotency, nothing-to-commit tolerance, `--dry-run`) / `--s3-bucket` (awscli sync, operand + missing-cli error paths). Real push verified vs local bare remote. (10a459a)
-- [ ] **Windows CI lane** — extend gate/notify verification beyond macOS/Linux (GH Actions windows job).
+- [x] **Windows CI lane** — windows-smoke GH workflow: pwsh compileall + fixture-driven gate/notify/trends-export(png)/mcp-stdio (86add39; green run pending on GH).
 
 ## Port-parity notes
 
