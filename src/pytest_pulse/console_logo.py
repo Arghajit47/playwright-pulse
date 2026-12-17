@@ -1,10 +1,24 @@
+import io
 import sys
 import os
 from rich.console import Console
-from rich.text import Text
 
-# Initialize the Rich Console
-console = Console()
+
+def _console() -> Console:
+    """Windows cp1252 consoles choke on the box-drawing separator (charmap).
+    Wrap the real stdout in a UTF-8 decoder so ANSI escapes still reach the
+    terminal/CI log; errors="replace" keeps any unencodable glyph from crashing
+    (CWE-116 class encoding failure under non-UTF-8 codepages)."""
+    try:
+        raw = open(sys.__stdout__.fileno(), "wb", buffering=0) if sys.__stdout__ else None
+    except (AttributeError, OSError, ValueError):
+        raw = None
+    file = io.TextIOWrapper(raw, encoding="utf-8", errors="replace", line_buffering=True,
+                            write_through=True) if raw is not None else sys.stdout
+    return Console(file=file, force_terminal=False)
+
+
+console = _console()
 
 LOGO_RAW = r"""                :------------                
                 --------------------            
