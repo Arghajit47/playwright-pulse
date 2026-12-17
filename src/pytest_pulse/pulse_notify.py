@@ -57,12 +57,22 @@ def _parse_args(argv: list[str] | None) -> dict[str, str | bool]:
 
     # --annotations/--quarantine are explicit modes: flag presence clears any
     # ambient PULSE_WEBHOOK_URL (an empty env value must not hijack them).
+    # 37: a bare --webhook-url (missing operand) is a config error — the env
+    # fallback must NOT silently take over when the flag is present.
+    has_webhook_flag = "--webhook-url" in args
     webhook_url = arg_value("--webhook-url") or os.environ.get("PULSE_WEBHOOK_URL") or ""
     if "--annotations" in args or "--quarantine" in args:
+        webhook_url = ""
+    # 38: ambient PULSE_WEBHOOK_URL must not hijack explicit local modes —
+    # --step-summary / --pr-comment write their OWN channel; webhook goes out
+    # only when --webhook-url was passed (or no explicit mode was requested).
+    explicit_local_mode = ("--step-summary" in args or "--pr-comment" in args) and not has_webhook_flag
+    if explicit_local_mode:
         webhook_url = ""
     return {
         "step_summary": "--step-summary" in args,
         "pr_comment": "--pr-comment" in args,
+        "webhook_flag_bare": has_webhook_flag and arg_value("--webhook-url") is None,
         "quarantine": "--quarantine" in args,
         "annotations": "--annotations" in args,
         "quarantine_min_runs": arg_value("--quarantine-min-runs") or os.environ.get("PULSE_QUARANTINE_MIN_RUNS") or "2",
@@ -309,19 +319,41 @@ def _esc_data(v: str) -> str:
     return str(v).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
 
 
+def _ini_pulse_value(name: str) -> str | None:
+    """Read a --pulse-* option from pytest.ini/tox.cfg/pyproject in pytest's
+    option syntax: both `--pulse-x=VAL` and the NEXT-LINE `--pulse-x VAL` (40).
+    pytest.ini addopts entries are whitespace tokens, so scan tokens."""
+    for ini_name in ("pytest.ini", "tox.ini", "setup.cfg", "pyproject.toml"):
+        ini = Path.cwd() / ini_name
+        try:
+            text = ini.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        tokens = text.split()
+        for i, tok in enumerate(tokens):
+            key = f"--{name}"
+            if tok == key and i + 1 < len(tokens):
+                return tokens[i + 1].strip("\"'")
+            if tok.startswith(key + "="):
+                return tok.split("=", 1)[1].strip("\"'")
+    return None
+
+
+def _report_output_dir(output_dir: str | None) -> str:
+    """The reporter's output dir: explicit flag > PULSE_REPORT_DIR > pytest.ini
+    --pulse-output-dir > CWD (39 — bare --annotations previously opened CWD and
+    missed the configured pulse-report dir)."""
+    return (output_dir or os.environ.get("PULSE_REPORT_DIR")
+            or _ini_pulse_value("pulse-output-dir") or ".")
+
+
 def _resolve_report_file(output_dir: str | None) -> str:
     """Configured outputFile aware (pytest.ini --pulse-output-file / default)."""
-    base = Path(output_dir or os.environ.get("PULSE_REPORT_DIR") or ".").expanduser()
+    base = Path(_report_output_dir(output_dir)).expanduser()
     # PY reporter writes playwright-pulse-report.json under the output dir;
-    # a pytest.ini may override via --pulse-output-file=...
-    name = "playwright-pulse-report.json"
-    ini = Path.cwd() / "pytest.ini"
-    try:
-        m = re.search(r"--pulse-output-file\s*=\s*([^\s\"']+)", ini.read_text(encoding="utf-8", errors="replace"))
-        if m:
-            name = m.group(1).strip("\"'")
-    except OSError:
-        pass
+    # a pytest.ini may override via --pulse-output-file=... (option syntax both
+    # forms, thread 40).
+    name = _ini_pulse_value("pulse-output-file") or "playwright-pulse-report.json"
     return str(base / name)
 
 
@@ -386,16 +418,28 @@ def _webhook(url: str, template: str, output_dir: str | None) -> None:
         sys.exit(2)
     text = _brief_text(output_dir)
     body = _webhook_body(template, text)
-    cmd = ["curl", "-s", "--fail-with-body", "-w", "\n%{http_code}", "-X", "POST",
+    # 15: read the HTTP status SEPARATELY from transport errors — no
+    # --fail-with-body, so a 404 doesn't masquerade as a network failure.
+    # 14: the URL is never echoed in any diagnostic below.
+    cmd = ["curl", "-s", "-w", "\n%{http_code}", "-X", "POST",
            "-H", "Content-Type: application/json", "--data", json.dumps(body), url]
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-        if proc.returncode != 0:
-            raise RuntimeError(proc.returncode)
-        lines = proc.stdout.strip().splitlines()
-        http_status = int(lines.pop())
-    except (RuntimeError, ValueError, subprocess.TimeoutExpired):
-        console.print(f"[bold red]pulse-notify: webhook delivery failed (network) — template {template}[/bold red]")
+    except (FileNotFoundError, PermissionError) as e:
+        # curl missing / not executable — a startup failure is its own class
+        console.print(f"[bold red]pulse-notify: webhook delivery could not start ({type(e).__name__}: curl not found or not executable?) — template {template}[/bold red]")
+        sys.exit(2)
+    except subprocess.TimeoutExpired:
+        console.print(f"[bold red]pulse-notify: webhook delivery timed out after 60s — template {template}[/bold red]")
+        sys.exit(2)
+    lines = proc.stdout.strip().splitlines()
+    try:
+        http_status = int(lines[-1])
+    except (IndexError, ValueError):
+        console.print(f"[bold red]pulse-notify: webhook delivery failed (no HTTP status) — template {template}[/bold red]")
+        sys.exit(2)
+    if proc.returncode != 0 and http_status == 0:
+        console.print(f"[bold red]pulse-notify: webhook delivery failed (network/transport, curl rc {proc.returncode}) — template {template}[/bold red]")
         sys.exit(2)
     if not (200 <= http_status < 300):
         console.print(f"[bold red]pulse-notify: webhook rejected with HTTP {http_status} — check the endpoint ({template} body shape)[/bold red]")
@@ -436,13 +480,30 @@ def _quarantine(output_dir: str | None, min_runs_raw: str | bool, fail_on: str |
     print()
     print("@pytest.fixture(autouse=True)")
     print("def _pulse_quarantine(request):")
-    print("    \"\"\"Skip quarantined tests by name match (titlePath + [project]).\"\"\"")
-    print("    ident = request.node.name")
-    print("    if ident in QUARANTINED or any(ident in q for q in QUARANTINED):")
-    print("        pytest.skip(\"Quarantined: recurring flake — see Pulse brief\")")
+    # 16: EXACT identity match only — substring matching once skipped
+    # `test_login` when only `test_login_admin` was quarantined. The reporter
+    # strips parametrize suffixes from titles, so nodeids carry a suffix the
+    # display name lacks: compare with the SAME suffix-stripping rule.
+    print("    def _norm(nodeid: str) -> str:")
+    print("        base = nodeid.split(\"[\", 1)[0]")
+    print("        return base.rsplit(\"::\", 1)[-1]")
+    print("    @pytest.fixture(autouse=True)")
+    print("    def _pulse_quarantine(request):")
+    print("        \"\"\"Skip ONLY tests whose exact identity is quarantined.\"\"\"")
+    print("        path = str(request.node.fspath)")
+    print("        name = _norm(request.node.nodeid)")
+    print("        for q in QUARANTINED:")
+    print("            q_name = q.rsplit(\" [\", 1)[0] if q.endswith(\"]\") else q")
+    print("            proj = q.rsplit(\" [\", 1)[1][:-1] if q.endswith(\"]\") else None")
+    print("            if name == q_name and (proj is None or proj in path or proj in request.node.keywords):")
+    print("                pytest.skip(\"Quarantined: recurring flake — see Pulse brief\")")
     print()
-    worst = cands[0]["name"].strip()
-    print(f"Reproduce the worst offender first: pytest -k {json.dumps(worst)}")
+    # 42: a display title (`test_auth > test_auth.py > test_login`) breaks
+    # `pytest -k` — reproduce via the pytest NODE ID instead.
+    worst = cands[0]
+    nodeid = worst.get("identity") or worst.get("name") or ""
+    nodeid = str(nodeid).split(" [")[0].replace(" > ", "::")
+    print(f"Reproduce the worst offender first: pytest {json.dumps(nodeid)}")
     print()
     print("_Remove entries as they pass 3+ consecutive runs — pulse_quarantine_readiness shows the streak decay._")
     if fail_on:
@@ -467,6 +528,9 @@ def _readiness_for_dir(dir_: str, min_runs: int) -> dict:
 
 def main(argv: list[str] | None = None) -> None:
     a = _parse_args(argv)
+    if a.pop("webhook_flag_bare", False):
+        console.print("[bold red]pulse-notify: --webhook-url requires a URL operand (or set PULSE_WEBHOOK_URL)[/bold red]")
+        sys.exit(2)
     if a["quarantine"]:
         _quarantine(a["outputdir"], a["quarantine_min_runs"], a["fail_on_quarantine"])
         return
