@@ -1076,6 +1076,45 @@ TOOL_FUNCS = {
     "pulse_quarantine_readiness": t_quarantine_readiness,
 }
 
+
+
+def _resource_runs():
+    """history runs including the CURRENT report as the newest entry."""
+    all_runs = list(_load_history_runs())
+    report = _load_report()
+    if report is not None:
+        all_runs.append(report)
+    return all_runs
+
+
+def _resource_payload(uri: str):
+    runs = _resource_runs()
+    if not runs:
+        return None
+    newest = runs[-1]
+    r = newest.get("run") or {}
+    summary = t_summary(newest)
+    if uri == "pulse://summary/latest":
+        return {
+            "totalTests": r.get("totalTests", 0), "passed": r.get("passed", 0),
+            "failed": r.get("failed", 0), "skipped": r.get("skipped", 0),
+            "flaky": r.get("flaky", 0), "duration": r.get("duration", 0),
+            "timestamp": r.get("timestamp"),
+        }
+    if uri == "pulse://runs/latest":
+        return newest
+    if uri == "pulse://trends/recent":
+        return t_trends(newest, {"runs": 10})
+    if uri == "pulse://report/current":
+        return newest
+    if uri.startswith("pulse://trace/"):
+        test_id = uri[len("pulse://trace/"):]
+        for t in newest.get("results") or []:
+            if t.get("id") == test_id:
+                return {"testId": test_id, "tracePath": t.get("tracePath")}
+        return None
+    return None
+
 # ---------------------------------------------------------------- JSON-RPC stdio
 
 def _send(obj):
@@ -1097,6 +1136,29 @@ def handle(msg):
         }})
     elif method == "notifications/initialized":
         pass
+    elif method == "resources/list":
+        runs = _resource_runs()
+        resources = [
+            {"uri": "pulse://summary/latest", "name": "Latest run summary", "mimeType": "application/json"},
+            {"uri": "pulse://runs/latest", "name": "Latest run archive", "mimeType": "application/json"},
+            {"uri": "pulse://trends/recent", "name": "Recent trends (last 10 runs)", "mimeType": "application/json"},
+            {"uri": "pulse://report/current", "name": "Full current report", "mimeType": "application/json"},
+        ]
+        if runs:
+            for t in (runs[-1].get("results") or [])[:50]:
+                if t.get("tracePath"):
+                    resources.append({"uri": f"pulse://trace/{t['id']}", "name": f"Trace: {t.get('name') or t['id']}", "mimeType": "application/zip"})
+        _send({"jsonrpc": "2.0", "id": mid, "result": {"resources": resources}})
+    elif method == "resources/read":
+        uri = (msg.get("params") or {}).get("uri", "")
+        if _load_report() is None and not _load_history_runs():
+            _send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32002, "message": "No Pulse report found at the configured location."}})
+            return
+        payload = _resource_payload(uri)
+        if payload is None:
+            _send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32002, "message": f"Unknown or empty resource: {uri}"}})
+            return
+        _send({"jsonrpc": "2.0", "id": mid, "result": {"contents": [{"uri": uri, "mimeType": "application/json", "text": json.dumps(payload, ensure_ascii=False)}]}})
     elif method == "tools/list":
         _send({"jsonrpc": "2.0", "id": mid, "result": {"tools": TOOLS}})
     elif method == "prompts/list":
@@ -1127,7 +1189,230 @@ def handle(msg):
     elif mid is not None:
         _send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"Unknown method: {method}"}})
 
+
+
+# ---------------------------------------------------------------- streamable-http transport
+
+import queue
+import threading
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+SESSION_TTL_S = 1800
+
+
+class _Session:
+    def __init__(self):
+        self.messages = []          # responses for GET-SSE replay
+        self.new_event = threading.Event()   # signals queue.append
+        self.last_seen = time.time()
+
+
+_SESSIONS: dict = {}
+_SESSIONS_LOCK = threading.Lock()
+_ALLOWED_ORIGINS: set = {
+    o.strip() for o in (os.environ.get("PULSE_MCP_ALLOWED_ORIGINS") or "").split(",") if o.strip()
+}
+
+
+def _sessions_sweep() -> None:
+    now = time.time()
+    with _SESSIONS_LOCK:
+        stale = [sid for sid, sess in _SESSIONS.items() if now - sess.last_seen > SESSION_TTL_S]
+        for sid in stale:
+            del _SESSIONS[sid]
+
+
+def _origin_allowed(origin: str | None) -> bool:
+    # Native clients (no Origin header) and localhost are trusted; browser
+    # origins need an explicit allowlist match.
+    if not origin:
+        return True
+    try:
+        host = re.match(r"^https?://([^/]+)", origin).group(1)
+    except (AttributeError, IndexError):
+        return False
+    if host.startswith(("localhost", "127.0.0.1", "[::1]")):
+        return True
+    return origin in _ALLOWED_ORIGINS or host in _ALLOWED_ORIGINS
+
+
+class _McpHttpHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "pulse-mcp"
+
+    def _cors(self, origin: str | None) -> None:
+        if origin:
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+        self.send_header("Access-Control-Allow-Headers",
+                         "Content-Type, Accept, Mcp-Session-Id, Mcp-Protocol-Version, Authorization, Last-Event-ID")
+
+    # ---- POST: JSON-RPC single/batch ----
+    def do_POST(self):
+        origin = self.headers.get("Origin")
+        if not _origin_allowed(origin):
+            self.send_response(403)
+            self._cors(origin)
+            self.end_headers()
+            self.wfile.write(b'{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"Origin not allowed"}}')
+            return
+        length = int(self.headers.get("Content-Length", 0) or 0)
+        raw = self.rfile.read(length).decode("utf-8", "replace")
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError:
+            self.send_response(400)
+            self._cors(origin)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}')
+            return
+        batch = payload if isinstance(payload, list) else [payload]
+
+        session_id = self.headers.get("Mcp-Session-Id")
+        with _SESSIONS_LOCK:
+            if session_id and session_id not in _SESSIONS:
+                self.send_response(404)
+                self._cors(origin)
+                self.end_headers()
+                return
+            if not session_id and any(isinstance(m, dict) and m.get("method") == "initialize" for m in batch):
+                session_id = uuid.uuid4().hex
+                _SESSIONS[session_id] = _Session()
+
+        # notifications (no id) → 202 empty per message; requests → route
+        only_notifications = all(not isinstance(m, dict) or "id" not in m for m in batch)
+        responses = []
+        for m in batch:
+            if not isinstance(m, dict) or "id" not in m:
+                try:
+                    handle(m)  # side-effectful notifications still processed
+                except Exception:
+                    pass
+                continue
+            _responses = []
+            orig_send = _send
+
+            def _capture(obj, _buf=_responses, _orig=orig_send):
+                _buf.append(obj)
+
+            globals()["_send"] = _capture
+            try:
+                handle(m)
+            finally:
+                globals()["_send"] = orig_send
+            responses.extend(_responses)
+
+        sess = _SESSIONS.get(session_id)
+        # streamable-HTTP: responses go back on the POST body; also enqueue for SSE replays
+        out = json.dumps(responses if payload_is_batch(payload) else (responses[0] if responses else None),
+                         ensure_ascii=False)
+        if sess is not None:
+            for resp in responses:
+                sess.messages.append(resp)
+            sess.new_event.set()
+            sess.last_seen = time.time()
+        if only_notifications:
+            # streamable-HTTP: ack notifications with 202 and an empty body
+            self.send_response(202)
+            self._cors(origin)
+            if session_id:
+                self.send_header("Mcp-Session-Id", session_id)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        self.send_response(200)
+        self._cors(origin)
+        self.send_header("Content-Type", "application/json")
+        if session_id:
+            self.send_header("Mcp-Session-Id", session_id)
+        self.send_header("Content-Length", str(len(out.encode("utf-8"))))
+        self.end_headers()
+        self.wfile.write(out.encode("utf-8"))
+
+    # ---- GET: SSE keep-alive stream ----
+    def do_GET(self):
+        origin = self.headers.get("Origin")
+        if not _origin_allowed(origin):
+            self.send_response(403)
+            self._cors(origin)
+            self.end_headers()
+            return
+        session_id = self.headers.get("Mcp-Session-Id")
+        if not session_id or session_id not in _SESSIONS:
+            self.send_response(404)
+            self._cors(origin)
+            self.end_headers()
+            return
+        sess = _SESSIONS[session_id]
+        self.send_response(200)
+        self._cors(origin)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "keep-alive")
+        self.end_headers()
+        try:
+            self.wfile.write(b": keep-alive\n\n")
+            self.wfile.flush()
+            idx = 0
+            # bounded server-side loop: 50 x 3s = ~150s max idle per GET
+            for _ in range(50):
+                sess.last_seen = time.time()
+                _sessions_sweep()
+                with _SESSIONS_LOCK:
+                    fresh = sess.messages[idx:]
+                    idx += len(fresh)
+                if fresh:
+                    for m in fresh:
+                        self.wfile.write(f"event: message\ndata: {json.dumps(m, ensure_ascii=False)}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                    continue
+                if sess.new_event.wait(timeout=3.0):
+                    sess.new_event.clear()
+                else:
+                    self.wfile.write(b": keep-alive\n\n")
+                    self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    # ---- DELETE: close session ----
+    def do_DELETE(self):
+        session_id = self.headers.get("Mcp-Session-Id")
+        with _SESSIONS_LOCK:
+            existed = _SESSIONS.pop(session_id, None) is not None if session_id else False
+        self.send_response(200 if existed else 404)
+        self.end_headers()
+
+    def log_message(self, *a):
+        pass
+
+
+def payload_is_batch(payload):
+    return isinstance(payload, list)
+
+
+def run_http(port: int) -> None:
+    srv = ThreadingHTTPServer(("127.0.0.1", port), _McpHttpHandler)
+    print(f"pulse-mcp: HTTP transport on http://127.0.0.1:{port} (SSE: GET, close: DELETE)", file=sys.stderr, flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
 def main():
+    argv = sys.argv[1:]
+    wants_http = "--http" in argv or os.environ.get("PULSE_MCP_HTTP_PORT")
+    if wants_http:
+        port = None
+        if "--port" in argv:
+            i = argv.index("--port")
+            if i + 1 < len(argv):
+                port = int(argv[i + 1])
+        port = port or int(os.environ.get("PULSE_MCP_HTTP_PORT") or 7860)
+        run_http(port)
+        return
     for line in sys.stdin:
         line = line.strip()
         if not line:
