@@ -156,12 +156,21 @@ def _env_summary(run: dict) -> list[dict]:
 # ---------------------------------------------------------------- attachment / trace paths (sandboxed)
 
 def _sandbox(rel_path: str) -> Path | None:
+    """Resolve an attachment path INSIDE the output dir, then double-check the
+    FINAL target (symlink chains resolve on the second pass too) stays inside
+    — `../` traversal and symlink escapes both fail relative_to (27)."""
     if not rel_path:
         return None
-    p = (OUTPUT_DIR / rel_path).resolve()
     try:
+        p = (OUTPUT_DIR / rel_path).resolve()
         p.relative_to(OUTPUT_DIR)
-    except ValueError:
+    except (ValueError, OSError):
+        return None
+    # symlink chain: the resolved real path must also live inside OUTPUT_DIR
+    try:
+        real = p.resolve()
+        real.relative_to(OUTPUT_DIR)
+    except (ValueError, OSError):
         return None
     return p if p.exists() else None
 
@@ -1312,17 +1321,23 @@ def _sessions_sweep() -> None:
             del _SESSIONS[sid]
 
 
+_LOOPBACK_BIND: bool = True  # run_http flips False when bound to 0.0.0.0/a LAN IP
+
+
 def _origin_allowed(origin: str | None) -> bool:
-    # Native clients (no Origin header) and localhost are trusted; browser
-    # origins need an explicit allowlist match.
+    # Native clients (no Origin header) are always trusted. Browser origins:
+    # loopback origins are trusted ONLY while the server binds loopback
+    # (30/CWE-346 — DNS-rebinding to a non-loopback bind must not inherit the
+    # localhost trust). A non-loopback bind requires an explicit allowlist hit.
     if not origin:
         return True
-    try:
-        host = re.match(r"^https?://([^/]+)", origin).group(1)
-    except (AttributeError, IndexError):
+    mt = re.match(r"^https?://([^/:]+)(:\d+)?$", origin)
+    if not mt:
         return False
-    if host.startswith(("localhost", "127.0.0.1", "[::1]")):
+    host = mt.group(1).lower()  # hostname WITHOUT the port for allowlist checks
+    if _LOOPBACK_BIND and host in ("localhost", "[::1]") or host.startswith("127.0.0.1"):
         return True
+    # allowlist matches either full origin or bare host
     return origin in _ALLOWED_ORIGINS or host in _ALLOWED_ORIGINS
 
 
@@ -1338,33 +1353,35 @@ class _McpHttpHandler(BaseHTTPRequestHandler):
                          "Content-Type, Accept, Mcp-Session-Id, Mcp-Protocol-Version, Authorization, Last-Event-ID")
 
     # ---- POST: JSON-RPC single/batch ----
+    def _framed(self, status: int, body: bytes, origin: str | None, ctype: str = "application/json") -> None:
+        # 31: HTTP/1.1 keep-alive needs an exact frame — a response with
+        # neither Content-Length nor Connection: close hangs readers.
+        self.send_response(status)
+        self._cors(origin)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_POST(self):
         origin = self.headers.get("Origin")
         if not _origin_allowed(origin):
-            self.send_response(403)
-            self._cors(origin)
-            self.end_headers()
-            self.wfile.write(b'{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"Origin not allowed"}}')
+            self._framed(403, b'{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"Origin not allowed"}}', origin)
             return
         length = int(self.headers.get("Content-Length", 0) or 0)
         raw = self.rfile.read(length).decode("utf-8", "replace")
         try:
             payload = json.loads(raw)
         except json.JSONDecodeError:
-            self.send_response(400)
-            self._cors(origin)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(b'{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}')
+            self._framed(400, b'{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}', origin)
             return
         batch = payload if isinstance(payload, list) else [payload]
 
+        _sessions_sweep()  # 32: expire stale entries before validating ids
         session_id = self.headers.get("Mcp-Session-Id")
         with _SESSIONS_LOCK:
             if session_id and session_id not in _SESSIONS:
-                self.send_response(404)
-                self._cors(origin)
-                self.end_headers()
+                self._framed(404, b'{"jsonrpc":"2.0","id":null,"error":{"code":-32001,"message":"Unknown session"}}', origin)
                 return
             if not session_id and any(isinstance(m, dict) and m.get("method") == "initialize" for m in batch):
                 session_id = uuid.uuid4().hex
@@ -1429,11 +1446,10 @@ class _McpHttpHandler(BaseHTTPRequestHandler):
             self._cors(origin)
             self.end_headers()
             return
+        _sessions_sweep()  # 32: expire BEFORE validating the session id
         session_id = self.headers.get("Mcp-Session-Id")
         if not session_id or session_id not in _SESSIONS:
-            self.send_response(404)
-            self._cors(origin)
-            self.end_headers()
+            self._framed(404, b'{"jsonrpc":"2.0","id":null,"error":{"code":-32001,"message":"Unknown session"}}', origin)
             return
         sess = _SESSIONS[session_id]
         self.send_response(200)
@@ -1480,6 +1496,7 @@ class _McpHttpHandler(BaseHTTPRequestHandler):
 
     # ---- DELETE: close session (and any open SSE stream riding it) ----
     def do_DELETE(self):
+        _sessions_sweep()  # 32: expire stale entries before validation
         session_id = self.headers.get("Mcp-Session-Id")
         with _SESSIONS_LOCK:
             existed = _SESSIONS.pop(session_id, None) is not None if session_id else False
@@ -1508,11 +1525,20 @@ def payload_is_batch(payload):
     return isinstance(payload, list)
 
 
+def _history_watch_dir() -> Path:
+    # 35: watch the SAME dir resource reads use — PULSE_HISTORY_DIR redirect
+    # must redirect the watcher too, or external archive changes go unnotified.
+    override = os.environ.get("PULSE_HISTORY_DIR")
+    return Path(override).expanduser().resolve() if override else (OUTPUT_DIR / "history").resolve()
+
+
 def _sweep_history_for_push() -> None:
     """Archive dir watcher (JS parity): mtime:size identity detects additions
     AND replacements (pruning keeps 15 — count-based watching goes blind).
-    On change, push notifications/resources/updated to every SSE client."""
-    hist = OUTPUT_DIR / "history"
+    On change — including the last archive being DELETED (36: an empty
+    snapshot still differs from a populated one) — push
+    notifications/resources/updated to every SSE client."""
+    hist = _history_watch_dir()
     try:
         files = sorted(p for p in hist.iterdir()
                        if p.name.startswith("trend-") and p.name.endswith(".json"))
@@ -1524,27 +1550,25 @@ def _sweep_history_for_push() -> None:
             except OSError:
                 pass  # raced a delete
         global _HISTORY_SNAPSHOT
-        if _HISTORY_SNAPSHOT is not None and files:
-            changed = (set(snapshot) != set(_HISTORY_SNAPSHOT)
-                       or any(snapshot[k] != _HISTORY_SNAPSHOT.get(k) for k in snapshot))
-            if changed:
-                note = {"jsonrpc": "2.0", "method": "notifications/resources/updated",
-                        "params": {"uri": "pulse://runs/latest"}}
-                payload = f"event: message\ndata: {json.dumps(note, ensure_ascii=False)}\n\n".encode("utf-8")
-                with _SSE_LOCK:
-                    dead = []
-                    for entry in SSE_CLIENTS:
-                        w = entry[1]
-                        try:
-                            w.write(payload)
-                            w.flush()
-                        except (BrokenPipeError, ConnectionResetError, OSError):
-                            dead.append(entry)
-                    for d in dead:
-                        try:
-                            SSE_CLIENTS.remove(d)
-                        except ValueError:
-                            pass
+        if _HISTORY_SNAPSHOT is not None and snapshot != _HISTORY_SNAPSHOT:
+            # 36: any transition counts — grow, replace, shrink-to-empty.
+            note = {"jsonrpc": "2.0", "method": "notifications/resources/updated",
+                    "params": {"uri": "pulse://runs/latest"}}
+            payload = f"event: message\ndata: {json.dumps(note, ensure_ascii=False)}\n\n".encode("utf-8")
+            with _SSE_LOCK:
+                dead = []
+                for entry in SSE_CLIENTS:
+                    w = entry[1]
+                    try:
+                        w.write(payload)
+                        w.flush()
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        dead.append(entry)
+                for d in dead:
+                    try:
+                        SSE_CLIENTS.remove(d)
+                    except ValueError:
+                        pass
         _HISTORY_SNAPSHOT = snapshot
     except OSError:
         pass  # history dir absent yet
@@ -1557,6 +1581,9 @@ def run_http(port: int) -> None:
     global _HISTORY_SNAPSHOT
     import threading as _t
     srv = ThreadingHTTPServer(("127.0.0.1", port), _McpHttpHandler)
+    # 30: loopback bind → localhost browser origins stay trusted; a future
+    # non-loopback bind must set the allowlist env for any browser origin.
+    globals()["_LOOPBACK_BIND"] = True
     print(f"pulse-mcp: HTTP transport on http://127.0.0.1:{port} (SSE: GET, close: DELETE)", file=sys.stderr, flush=True)
     watcher_stop = _t.Event()
 
