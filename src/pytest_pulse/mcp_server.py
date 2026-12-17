@@ -1201,6 +1201,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 SESSION_TTL_S = 1800
 
 
+SSE_CLIENTS: list = []   # raw HTTP handlers in SSE mode (push targets)
+_SSE_LOCK = threading.Lock()
+
+
 class _Session:
     def __init__(self):
         self.messages = []          # responses for GET-SSE replay
@@ -1352,10 +1356,12 @@ class _McpHttpHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-cache")
         self.send_header("Connection", "keep-alive")
         self.end_headers()
+        idx = 0
+        with _SSE_LOCK:
+            SSE_CLIENTS.append(("push", self.wfile))
         try:
             self.wfile.write(b": keep-alive\n\n")
             self.wfile.flush()
-            idx = 0
             # bounded server-side loop: 50 x 3s = ~150s max idle per GET
             for _ in range(50):
                 sess.last_seen = time.time()
@@ -1371,10 +1377,23 @@ class _McpHttpHandler(BaseHTTPRequestHandler):
                 if sess.new_event.wait(timeout=3.0):
                     sess.new_event.clear()
                 else:
+                    with _SSE_LOCK:
+                        gone = [c for c in SSE_CLIENTS if c[1] is self.wfile]
+                        for g in gone:
+                            try:
+                                SSE_CLIENTS.remove(g)
+                            except ValueError:
+                                pass
                     self.wfile.write(b": keep-alive\n\n")
                     self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError):
             pass
+        finally:
+            with _SSE_LOCK:
+                try:
+                    SSE_CLIENTS.remove(("push", self.wfile))
+                except ValueError:
+                    pass
 
     # ---- DELETE: close session ----
     def do_DELETE(self):
@@ -1392,13 +1411,69 @@ def payload_is_batch(payload):
     return isinstance(payload, list)
 
 
+def _sweep_history_for_push() -> None:
+    """Archive dir watcher (JS parity): mtime:size identity detects additions
+    AND replacements (pruning keeps 15 — count-based watching goes blind).
+    On change, push notifications/resources/updated to every SSE client."""
+    hist = OUTPUT_DIR / "history"
+    try:
+        files = sorted(p for p in hist.iterdir()
+                       if p.name.startswith("trend-") and p.name.endswith(".json"))
+        snapshot = {}
+        for f in files:
+            try:
+                st = f.stat()
+                snapshot[f.name] = f"{st.st_mtime_ns}:{st.st_size}"
+            except OSError:
+                pass  # raced a delete
+        global _HISTORY_SNAPSHOT
+        if _HISTORY_SNAPSHOT is not None and files:
+            changed = (set(snapshot) != set(_HISTORY_SNAPSHOT)
+                       or any(snapshot[k] != _HISTORY_SNAPSHOT.get(k) for k in snapshot))
+            if changed:
+                note = {"jsonrpc": "2.0", "method": "notifications/resources/updated",
+                        "params": {"uri": "pulse://runs/latest"}}
+                payload = f"event: message\ndata: {json.dumps(note, ensure_ascii=False)}\n\n".encode("utf-8")
+                with _SSE_LOCK:
+                    dead = []
+                    for entry in SSE_CLIENTS:
+                        w = entry[1]
+                        try:
+                            w.write(payload)
+                            w.flush()
+                        except (BrokenPipeError, ConnectionResetError, OSError):
+                            dead.append(entry)
+                    for d in dead:
+                        try:
+                            SSE_CLIENTS.remove(d)
+                        except ValueError:
+                            pass
+        _HISTORY_SNAPSHOT = snapshot
+    except OSError:
+        pass  # history dir absent yet
+
+
+_HISTORY_SNAPSHOT = None
+
+
 def run_http(port: int) -> None:
+    global _HISTORY_SNAPSHOT
+    import threading as _t
     srv = ThreadingHTTPServer(("127.0.0.1", port), _McpHttpHandler)
     print(f"pulse-mcp: HTTP transport on http://127.0.0.1:{port} (SSE: GET, close: DELETE)", file=sys.stderr, flush=True)
+    watcher_stop = _t.Event()
+
+    def _watch():
+        while not watcher_stop.wait(timeout=2.0):
+            _sweep_history_for_push()
+
+    _t.Thread(target=_watch, daemon=True).start()
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
         pass
+    finally:
+        watcher_stop.set()
 
 
 def main():

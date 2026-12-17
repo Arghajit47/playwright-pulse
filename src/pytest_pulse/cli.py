@@ -217,7 +217,7 @@ def generate_trend_cli(argv=None) -> None:
                    help="tag this archive with a branch name (default: run.branch or PULSE_BRANCH/GITHUB_HEAD_REF/GIT_BRANCH)")
     p.add_argument("--prune", dest="prune", default=None, metavar="Nd",
                    help="age-based pruning: delete archives older than N days (overrides the count-based keep-15)")
-    p.add_argument("--export", dest="export", default=None, choices=["csv", "json"],
+    p.add_argument("--export", dest="export", default=None, choices=["csv", "json", "png"],
                    help="write a standup table pulse-trends.csv|json next to the history dir")
     args = p.parse_args(argv)
     animate()
@@ -233,7 +233,11 @@ def generate_trend_cli(argv=None) -> None:
     )
     if args.export:
         from .pulse_trends_export import export_trends
-        export_trends(output_dir, fmt=args.export)
+        if args.export == "png":
+            from .pulse_trends_export import export_trends_png
+            export_trends_png(output_dir)
+        else:
+            export_trends(output_dir, fmt=args.export)
 
 
 # ── Shared stat printer ─────────────────────────────────────────────────────────

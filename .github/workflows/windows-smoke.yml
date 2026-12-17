@@ -1,0 +1,67 @@
+name: windows-smoke
+
+on:
+  push:
+    branches: ["**"]
+  pull_request
+
+jobs:
+  gate-notify-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install (editable)
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e .
+
+      - name: Syntax check (all shipped modules)
+        shell: pwsh
+        run: |
+          python -m compileall -q src/pytest_pulse
+          Write-Host "syntax ok on windows"
+
+      - name: Build a fixture report + archive
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path fixture/history | Out-Null
+          $run = @{ id = "smoke"; timestamp = (Get-Date).ToUniversalTime().ToString("o"); totalTests = 2; passed = 1; failed = 1; skipped = 0; flaky = 0; duration = 1000; branch = "main" }
+          $results = @(
+            @{ id = "t1"; name = "passes"; spec_file = "a.spec.py"; status = "passed"; startTime = "2026-01-01T00:00:00Z"; retries = @() },
+            @{ id = "t2"; name = "fails"; spec_file = "b.spec.py"; status = "failed"; startTime = "2026-01-01T00:00:01Z"; retries = @() }
+          )
+          @{ run = $run; results = $results; metadata = @{} } | ConvertTo-Json -Depth 6 | Set-Content fixture/playwright-pulse-report.json
+          @{ run = $run; results = $results; metadata = @{} } | ConvertTo-Json -Depth 6 | Set-Content fixture/history/trend-1797000000000.json
+          Write-Host "fixture written"
+
+      - name: Gate reads the fixture (path-separator proof)
+        shell: pwsh
+        run: pulse-gate --outputDir fixture --skip-drift --max-flaky 5
+        env:
+          NO_COLOR: "1"
+          FORCE_COLOR: "0"
+
+      - name: Notify --annotations renders (cwd/windows newline proof)
+        shell: pwsh
+        run: pulse-notify --outputDir fixture --annotations
+        env:
+          NO_COLOR: "1"
+
+      - name: Trends export csv + png (stdlib PNG writer on windows proof)
+        shell: pwsh
+        run: |
+          generate-trend --outputDir fixture --export csv
+          generate-trend --outputDir fixture --export png
+          if (-not (Test-Path fixture/pulse-trends.png)) { throw "png missing" }
+
+      - name: MCP stdio handshake
+        shell: pwsh
+        run: |
+          '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | pulse-mcp
+        env:
+          PULSE_REPORT_DIR: fixture

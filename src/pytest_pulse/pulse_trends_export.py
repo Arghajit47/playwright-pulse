@@ -10,6 +10,8 @@ from __future__ import annotations
 import csv
 import json
 import os
+import struct
+import zlib
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -76,3 +78,71 @@ def _csv_cell(v: str) -> str:
     if any(c in v for c in (",", '"', "\n", "\r")):
         return '"' + v.replace('"', '""') + '"'
     return v
+
+
+# ---------------------------------------------------------------- PNG (gap 2)
+
+def _png_chunk(tag: bytes, data: bytes) -> bytes:
+    return (struct.pack(">I", len(data)) + tag + data
+            + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+
+
+def _write_png(path: Path, w: int, h: int, pixels: bytearray) -> None:
+    """Minimal truecolor PNG writer: zlib IDAT, no external deps."""
+    raw = b"".join(b"\x00" + bytes(pixels[y * w * 3:(y + 1) * w * 3]) for y in range(h))
+    with open(path, "wb") as fh:
+        fh.write(b"\x89PNG\r\n\x1a\n")
+        fh.write(_png_chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)))
+        fh.write(_png_chunk(b"IDAT", zlib.compress(raw, 6)))
+        fh.write(_png_chunk(b"IEND", b""))
+
+
+def _chart_png(rows: list, path: Path) -> None:
+    """Pass-rate bars over the trend window (one bar per run), 640x240.
+    Gridlines at 25%, 50%, 75%, 100%; each bar labeled by its pass rate band.
+    """
+    W, H = 640, 240
+    MARGIN, BASE = 8, H - 20
+    px = bytearray(W * H * 3)
+    # background #14181f, grid #262c36
+    for i in range(W * H):
+        px[i * 3:i * 3 + 3] = b"\x14\x18\x1f"
+    for y in (BASE - int((BASE - 16) * q) for q in (0.25, 0.5, 0.75, 1.0)):
+        for x in range(MARGIN, W - MARGIN):
+            i = (y * W + x) * 3
+            px[i:i + 3] = b"\x26\x2c\x36"
+
+    n = max(len(rows), 1)
+    bar_w = max(2, min(28, (W - 2 * MARGIN) // n - 2))
+    gap = max(0, ((W - 2 * MARGIN) // n) - bar_w)
+    x = MARGIN
+    for r in rows:
+        rate = (r.get("passRatePercent") or 0) / 100.0
+        hgt = int((BASE - 16) * rate)
+        color = b"\x3f\xd9\x1c" if rate >= 0.95 else (b"\xe2\xb3\x38" if rate >= 0.8 else b"\xe1\x53\x1b")
+        for yy in range(BASE - hgt, BASE):
+            for xx in range(x, min(x + bar_w, W - MARGIN)):
+                i = (yy * W + xx) * 3
+                px[i:i + 3] = color
+        x += bar_w + gap
+    # baseline
+    for xx in range(MARGIN, W - MARGIN):
+        i = (BASE * W + xx) * 3
+        px[i:i + 3] = b"\x4a\x55\x68"
+    _write_png(path, W, H, px)
+
+
+def export_trends_png(output_dir: str) -> None:
+    """Write pulse-trends.png chart next to the CSV/JSON exports."""
+    base = Path(os.path.realpath(output_dir))
+    history_dir = base / "history"
+    if not history_dir.is_dir():
+        console.print(f"[bold blue]PulseReport:[/bold blue] no history dir at {history_dir} — archive runs first.")
+        return
+    rows = _collect(history_dir)
+    if not rows:
+        console.print("[bold blue]PulseReport:[/bold blue] no archives to export.")
+        return
+    out = base / "pulse-trends.png"
+    _chart_png(rows, out)
+    console.print(f"[bold blue]PulseReport:[/bold blue] exported {len(rows)} run(s) → {out}")
