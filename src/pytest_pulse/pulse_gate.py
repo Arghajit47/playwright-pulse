@@ -96,6 +96,9 @@ def main(argv=None) -> None:
     p.add_argument("--skip-drift", dest="skip_drift", action="store_true")
     p.add_argument("--require-baseline", dest="require_baseline", action="store_true")
     args, unknown = p.parse_known_args(argv)
+    if unknown:
+        console.print(f"[bold red]pulse-gate: unknown option(s): {' '.join(unknown)} — run pulse-gate --help[/bold red]")
+        sys.exit(2)
 
     # ---- C. policy-as-file: defaults < pulse.config.json < flags ----
     explicit_cfg = args.config
@@ -133,13 +136,31 @@ def main(argv=None) -> None:
     _SENTINEL = ("__pulse_default__",)
 
     def _flag(dest_name, flag_str, default, cast):
-        explicit = dest_name in explicit_flags
-        if explicit:
-            return cast(getattr(args, dest_name))
-        pv = policy_value(flag_str)
-        if pv is not None:
-            return cast(pv)
-        return cast(default)
+        # 10: validate operands BEFORE the cast — a malformed value must exit 2
+        # with a config-error message, not a traceback from int("bad").
+        if dest_name in explicit_flags:
+            raw = _explicit_value(flag_str)
+            if raw is None:
+                raw = getattr(args, dest_name)
+        else:
+            raw = policy_value(flag_str)
+            if raw is None:
+                return cast(default)
+        cast_name = getattr(cast, "__name__", "")
+        try:
+            val = cast(raw)
+        except (TypeError, ValueError):
+            kind = "an integer" if cast_name == "int" else "a number"
+            console.print(f"[bold red]pulse-gate: {flag_str} expects {kind} — got {json.dumps(raw)}[/bold red]")
+            sys.exit(2)
+        if cast_name == "int":
+            try:
+                if str(val) != str(raw).strip():
+                    raise ValueError
+            except ValueError:
+                console.print(f"[bold red]pulse-gate: {flag_str} expects an integer — got {json.dumps(raw)}[/bold red]")
+                sys.exit(2)
+        return val
 
     explicit_flags = set()
 
@@ -151,6 +172,10 @@ def main(argv=None) -> None:
     def _mark(dest_name):
         explicit_flags.add(dest_name)
 
+    # 11: argparse accepts BOTH `--flag value` and `--flag=value`; explicitness
+    # must cover the equals form or `--max-flaky=2` silently falls back to the
+    # policy/default while `--max-flaky 2` is honored.
+    _argv_tokens = list(argv) if argv is not None else sys.argv[1:]
     for dest_name, flag_str in (
         ("max_flaky", "--max-flaky"),
         ("drift_pct", "--drift-pct"),
@@ -162,8 +187,17 @@ def main(argv=None) -> None:
         ("skip_drift", "--skip-drift"),
         ("require_baseline", "--require-baseline"),
     ):
-        if flag_str in (argv if argv is not None else sys.argv[1:]) or flag_str in sys.argv[1:] and argv is None:
+        if flag_str in _argv_tokens or any(t.startswith(flag_str + "=") for t in _argv_tokens):
             _mark(dest_name)
+
+    def _explicit_value(flag_str: str):
+        # raw operand after `--flag` (space form beats = form), else None
+        if flag_str in _argv_tokens:
+            i = _argv_tokens.index(flag_str)
+            if i + 1 < len(_argv_tokens) and not _argv_tokens[i + 1].startswith("--"):
+                return _argv_tokens[i + 1]
+        eq = next((t.split("=", 1)[1] for t in _argv_tokens if t.startswith(flag_str + "=")), None)
+        return eq
 
     argv_tokens = list(argv) if argv is not None else sys.argv[1:]
     max_flaky = _flag("max_flaky", "--max-flaky", 0, int)
@@ -173,7 +207,9 @@ def main(argv=None) -> None:
     baseline_branch = args.baseline_branch if "baseline_branch" in explicit_flags else policy_value("--baseline-branch")
     baseline_ts = args.baseline_ts if "baseline_ts" in explicit_flags else policy_value("--baseline-ts")
     skip_drift = (args.skip_drift or "skip_drift" in explicit_flags or policy.get("skipDrift") is True)
-    require_baseline_flag = args.require_baseline
+    # 12: the policy file may set requireBaseline — the no-baseline guard must
+    # honor it even though the CLI flag was never passed.
+    require_baseline_flag = bool(args.require_baseline or policy.get("requireBaseline") is True)
 
     # ci-cost chain: flag > policy > env; a bare --ci-cost is a misconfig.
     _ci_flag = "ci_cost" in explicit_flags
@@ -321,8 +357,9 @@ def main(argv=None) -> None:
             shown = ", ".join(newly_broken[:8]) + (" …" if len(newly_broken) > 8 else "")
             breaches.append(f"{len(newly_broken)} newly broken vs baseline: {shown}")
     else:
-        if args.require_baseline:
-            console.print("[bold red]pulse-gate: --require-baseline set but no baseline archive exists in history/.[/bold red]")
+        if require_baseline_flag:
+            src = "policy requireBaseline" if "--require-baseline" not in _argv_tokens else "--require-baseline"
+            console.print(f"[bold red]pulse-gate: {src} set but no baseline archive exists in history/.[/bold red]")
             sys.exit(2)
         notes.append("no baseline archive found — newlyBroken check skipped (run pulse-generate-trend to enable)")
 
@@ -387,7 +424,9 @@ def main(argv=None) -> None:
                     continue
                 med = statistics.median(arr)
                 dur_now = t.get("duration", 0) or 0
-                if dur_now > med * (1 + float(drift_pct or 50.0) / 100):
+                # 13: drift_pct must keep an explicit 0 budget — `or 50.0` turned
+                # --drift-pct 0 into 50 and silently allowed the increase.
+                if dur_now > med * (1 + float(drift_pct) / 100):
                     drifted.append(f"{test_key(t)} {t.get('duration')}ms vs median {int(med)}ms")
         if low_sample:
             notes.append(f"drift skipped for {low_sample} test(s) with <3 archived samples (median too volatile)")
