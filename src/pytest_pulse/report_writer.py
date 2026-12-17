@@ -156,11 +156,25 @@ def merge_raw_reports(reports: list[dict]) -> dict:
 
     # Re-calculate summary from all combined results
     combined_run = calculate_summary(all_results)
-    
+
     import time, uuid
     run_id = f"merged-{int(time.time() * 1000)}-581d5ad8-ce75-4ca5-94a6-ed29c466c815"
     combined_run["id"] = run_id
     combined_run["timestamp"] = latest_ts
+    # 08: preserve `branch` through every merge path — xdist master, sequential
+    # merges and CI shard merges all rebuild `run` here; dropping run.branch
+    # un-tagged the report and the next automatic archive lost its branch.
+    branch = None
+    for rep in reports:
+        b = (rep.get("run") or {}).get("branch")
+        if b:
+            branch = b
+            break
+    if not branch:
+        import os as _os
+        branch = _os.environ.get("PULSE_BRANCH") or _os.environ.get("GITHUB_HEAD_REF") or _os.environ.get("GIT_BRANCH")
+    if branch:
+        combined_run["branch"] = branch
     if environments:
         combined_run["environment"] = environments
 

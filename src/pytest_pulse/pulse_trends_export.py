@@ -66,6 +66,8 @@ def export_trends(output_dir: str, fmt: str = "csv") -> None:
                     "skipped", "flaky", "passRatePercent", "durationMs"]
             w.writerow(cols)
             for r in rows:
+                # 17: raw cells — csv.writer escapes once; pre-quoting here made
+                # `feature/a,b` serialize as """feature/a,b""" (double quotes).
                 w.writerow([_csv_cell(str(r[c])) for c in cols])
     else:
         out = base / "pulse-trends.json"
@@ -74,9 +76,13 @@ def export_trends(output_dir: str, fmt: str = "csv") -> None:
 
 
 def _csv_cell(v: str) -> str:
-    """Quote cells containing comma/quote/newline (CSV-injection safe)."""
-    if any(c in v for c in (",", '"', "\n", "\r")):
-        return '"' + v.replace('"', '""') + '"'
+    """CSV-injection guard (OWASP): neutralize spreadsheet formula prefixes
+    (=+-@ and tab/CR). Do NOT pre-quote — csv.writer owns escaping (thread 17:
+    pre-quoting produced a double-escaped cell for `feature/a,b`)."""
+    if v and v[0] in ("=", "+", "-", "@"):
+        return "'" + v
+    if v and v[0] in ("\t", "\r", "\n"):
+        return "'" + v
     return v
 
 
@@ -112,11 +118,23 @@ def _chart_png(rows: list, path: Path) -> None:
             i = (y * W + x) * 3
             px[i:i + 3] = b"\x26\x2c\x36"
 
-    n = max(len(rows), 1)
+    # 19: when rows exceed the drawable width, fixed 2px bars overrun 640px
+    # and the NEWEST runs fall off the chart. Render OLDEST→NEWEST from the
+    # RIGHT so the newest run is always the right-most visible bar, sampling
+    # an evenly-spaced subset when the history is longer than the canvas.
+    rows_shown = rows
+    max_bars = (W - 2 * MARGIN) // 4  # 2px bar + 2px gap minimum
+    if len(rows) > max_bars:
+        # sample newest + evenly spread older ones (dict-by-index dedupe);
+        # index formula must SCALE the canvas span up to the row count, so the
+        # NEWEST run (index len(rows)-1) is always the last sampled bar.
+        idxs = sorted({round(i / (max_bars - 1) * (len(rows) - 1)) for i in range(max_bars)})
+        rows_shown = [rows[i] for i in idxs[-max_bars:]]
+    n = max(len(rows_shown), 1)
     bar_w = max(2, min(28, (W - 2 * MARGIN) // n - 2))
     gap = max(0, ((W - 2 * MARGIN) // n) - bar_w)
-    x = MARGIN
-    for r in rows:
+    x = W - MARGIN - min(bar_w, W - 2 * MARGIN)
+    for r in reversed(rows_shown):
         rate = (r.get("passRatePercent") or 0) / 100.0
         hgt = int((BASE - 16) * rate)
         color = b"\x3f\xd9\x1c" if rate >= 0.95 else (b"\xe2\xb3\x38" if rate >= 0.8 else b"\xe1\x53\x1b")
@@ -124,7 +142,9 @@ def _chart_png(rows: list, path: Path) -> None:
             for xx in range(x, min(x + bar_w, W - MARGIN)):
                 i = (yy * W + xx) * 3
                 px[i:i + 3] = color
-        x += bar_w + gap
+        x -= bar_w + gap
+        if x < MARGIN:
+            break
     # baseline
     for xx in range(MARGIN, W - MARGIN):
         i = (BASE * W + xx) * 3

@@ -224,13 +224,16 @@ def generate_trend_cli(argv=None) -> None:
     output_dir, output_file = _resolve_dirs(args)
 
     from .merge_reports import archive_trend
-    archive_trend(
+    ok = archive_trend(
         output_dir,
         output_file,
         max_history=args.max_history,
         branch=args.branch,
         prune_days=args.prune,
     )
+    if not ok:
+        # 51: invalid --prune / unreadable report → nonzero exit, no export.
+        sys.exit(2)
     if args.export:
         from .pulse_trends_export import export_trends
         if args.export == "png":

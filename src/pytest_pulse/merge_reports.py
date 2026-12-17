@@ -243,13 +243,18 @@ def archive_trend(
     max_history: int = 15,
     branch: str | None = None,
     prune_days: str | None = None,
-) -> None:
-    """Copy the current run JSON into a *history/* sub-directory for trend analysis."""
+) -> bool:
+    """Copy the current run JSON into a *history/* sub-directory for trend analysis.
+
+    Returns False when the invocation must fail (missing report, unreadable
+    report, or an invalid --prune operand — thread 51: such failures must
+    abort BEFORE the archive is written); True on success.
+    """
     base_real = os.path.realpath(output_dir)
     src = _safe_join(base_real, os.path.basename(output_file))
     if not os.path.isfile(src):
         console.print(f"[bold blue]PulseReport:[/bold blue] {src} not found, cannot archive trend.")
-        return
+        return False
 
     history_dir = _safe_join(base_real, "history")
     os.makedirs(history_dir, exist_ok=True)
@@ -268,7 +273,7 @@ def archive_trend(
                 pass
     except Exception as exc:
         console.print(f"[bold blue]PulseReport:[/bold blue] Cannot read {src}: {exc}")
-        return
+        return False
 
     # Branch tagging (--branch flag > run.branch > env chain, mirroring the JS
     # generate-trend): archives carry run.branch so --baseline-branch can
@@ -283,6 +288,32 @@ def archive_trend(
     )
     if archive_branch and isinstance(data.get("run"), dict):
         data["run"]["branch"] = archive_branch
+        # 07: auto re-archiving (generate-report / generate-pulse-report) reads
+        # the report fresh; if it was never stamped (no --branch, no run.branch,
+        # no env), subsequent archives lose the branch context. Tag the report
+        # in place too so the branch survives every later archive.
+        if not branch:
+            try:
+                rep = json.loads(open(src, "r", encoding="utf-8").read())
+                run = rep.get("run") or {}
+                if not run.get("branch") and not os.environ.get("PULSE_BRANCH") \
+                        and not os.environ.get("GITHUB_HEAD_REF") and not os.environ.get("GIT_BRANCH"):
+                    run["branch"] = archive_branch
+                    with open(src, "w", encoding="utf-8") as fh2:
+                        json.dump(rep, fh2, indent=2, ensure_ascii=False)
+            except (OSError, json.JSONDecodeError):
+                pass
+        # explicit --branch without any source tag: stamp the report as well —
+        # `generate-trend --branch main` must leave run.branch = main for the
+        # NEXT automatic archive to inherit.
+        elif isinstance(data.get("run"), dict) and not (data["run"].get("branch") or os.environ.get("PULSE_BRANCH")):
+            try:
+                rep = json.loads(open(src, "r", encoding="utf-8").read())
+                (rep.get("run") or {})["branch"] = branch
+                with open(src, "w", encoding="utf-8") as fh2:
+                    json.dump(rep, fh2, indent=2, ensure_ascii=False)
+            except (OSError, json.JSONDecodeError):
+                pass
 
     dest = _safe_join(history_dir, f"trend-{ts_ms}.json")
     with open(dest, "w", encoding="utf-8") as fh:
@@ -296,11 +327,15 @@ def archive_trend(
         [f for f in os.listdir(history_dir) if f.startswith("trend-") and f.endswith(".json")],
         key=lambda f: _trend_ts(f),
     )
-    pruned = 0
+    invalid_prune = False
     if prune_days:
         m = re.match(r"^(\d+)d$", str(prune_days).strip())
         if not m:
-            console.print(f"[bold blue]PulseReport:[/bold blue] --prune expects <Nd> (e.g. 90d), got {prune_days!r} — skipping prune.")
+            # 51: a malformed retention operand must fail the invocation BEFORE
+            # the archive is written — exiting 0 here silently skipped the
+            # default count-based pruning too.
+            console.print(f"[bold red]PulseReport: --prune expects <Nd> (e.g. 90d), got {prune_days!r} — archive aborted.[/bold red]")
+            invalid_prune = True
         else:
             cutoff_ms = int(time.time() * 1000) - int(m.group(1)) * 86400_000
             for fname in history_files:
@@ -322,6 +357,10 @@ def archive_trend(
             except OSError:
                 pass
         console.print(f"[bold blue]PulseReport:[/bold blue] Pruned {len(to_delete)} old history files.")
+
+    if invalid_prune:
+        return False
+    return True
 
 
 def _trend_ts(fname: str) -> int:
