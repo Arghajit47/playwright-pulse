@@ -302,8 +302,10 @@ TOOLS = [
     {"name": "pulse_compare_runs", "description": "Diff latest run vs previous history run: newly broken, fixed, still-broken tests."},
     {"name": "pulse_get_performance", "description": "Slowest tests and steps, total test time, retry-wasted time, duration trend watch."},
     {"name": "pulse_get_brief", "description": "Ready-to-paste standup brief; format arg: markdown (default) | slack | html."},
-    {"name": "pulse_predict", "description": "Least-squares pass-rate projection over the trend window: improving/degrading/flat verdict, projected next 5 runs, breach-in-N when passRateFloor given (needs 3+ archived runs)."},
-    {"name": "pulse_quarantine_readiness", "description": "Tests misbehaving in minRuns+ consecutive archived runs (flaky attempts count bad; skipped breaks the streak). Feeds the pulse-notify --quarantine skip-hook emitter."},
+    {"name": "pulse_predict", "description": "Least-squares pass-rate projection over the trend window: improving/degrading/flat verdict, projected next 5 runs, breach-in-N when passRateFloor given (needs 3+ archived runs).",
+     "inputSchema": {"type": "object", "properties": {"runs": {"type": "integer", "minimum": 3, "maximum": 15, "description": "Trend window size (default 10)"}, "passRateFloor": {"type": "number", "description": "Breach threshold in percent"}}}},
+    {"name": "pulse_quarantine_readiness", "description": "Tests misbehaving in minRuns+ consecutive archived runs (flaky attempts count bad; skipped breaks the streak). Feeds the pulse-notify --quarantine skip-hook emitter.",
+     "inputSchema": {"type": "object", "properties": {"minRuns": {"type": "integer", "minimum": 1, "default": 2, "description": "Consecutive-bad-run threshold"}}}},
 ]
 
 PROMPTS = [
@@ -586,14 +588,18 @@ def t_trends(report, args):
     groups = None
     if group_by in ("browser", "group"):
         gmap: dict = {}
+        # Seed groups from CURRENT results too: with no archives, a report
+        # holding a failed test previously produced groups: [] and the group
+        # only appeared once an archive seeded it (thread 21).
+        for t in report.get("results", []):
+            g = t.get("browser") if group_by == "browser" else (t.get("group") or t.get("suiteName") or "ungrouped")
+            gmap.setdefault(g, {"pass": 0, "total": 0})
         for h in runs:
             for t in h.get("results", []):
                 g = t.get("browser") if group_by == "browser" else (t.get("group") or t.get("suiteName") or "ungrouped")
                 gmap.setdefault(g, {"pass": 0, "total": 0})
         for t in report.get("results", []):
             g = t.get("browser") if group_by == "browser" else (t.get("group") or t.get("suiteName") or "ungrouped")
-            if g not in gmap:
-                continue
             st = t.get("final_status") or t.get("status")
             gmap[g]["total"] += 1
             if st in ("passed", "flaky"):
@@ -750,16 +756,24 @@ def t_quarantine_readiness(report, args):
     for r in per_run:
         run_ts = (r.get("run") or {}).get("timestamp")
         results = r.get("results") or []
+        # 23: count each distinct identity at most once per archived run —
+        # the reporter strips parametrize suffixes from titles while keeping
+        # distinct ids, so two failing cases of one parametrized test share a
+        # display name and previously double-charged the streak.
+        seen_in_run: set = set()
         for t in results:
             st_raw = t.get("final_status") or t.get("status") or "unknown"
             outcome = t.get("outcome")
             is_flaky_attempt = outcome == "flaky" or st_raw == "flaky"
             status = "flaky" if is_flaky_attempt else st_raw
-            key_parts = [t.get("name") or ""]
+            # 22: a test ABSENT from a run breaks the streak — streaks must
+            # reach the LATEST archive with no gaps. Track per-run presence;
+            # identities missing from this run cannot keep a trailing streak.
             proj = (t.get("browser") or t.get("projectName") or "").strip()
             identity = t.get("name") or ""
             if proj:
                 identity = f"{identity} [{proj}]"
+            seen_in_run.add(identity)
             rec = streak.setdefault(identity, {"badStreak": 0, "lastGood": None, "sampleName": t.get("name") or ""})
             if status in ("failed", "flaky", "timedout"):
                 rec["badStreak"] += 1
@@ -767,6 +781,11 @@ def t_quarantine_readiness(report, args):
                 rec["badStreak"] = 0
                 rec["lastGood"] = run_ts
             elif status == "skipped":
+                rec["badStreak"] = 0
+        # presence-gap pass: every identity that EXISTS but skipped this run
+        # has its trailing streak broken (absence = cannot confirm it kept failing)
+        for ident, rec in streak.items():
+            if ident not in seen_in_run:
                 rec["badStreak"] = 0
 
     candidates = [
@@ -886,18 +905,26 @@ def parse_codeowners(text: str) -> list:
 
 
 def owner_pattern_matches(pattern: str, file_path: str) -> bool:
-    # Forms: exact path, dir/ (any depth), single-* globs. Leading "/" is
-    # repo-root anchoring — reports already store repo-relative paths, so the
-    # slash is stripped and prefix logic does the rest.
+    # GitHub semantics (threads 25): a leading "/" anchors to the repo ROOT;
+    # no slash prefix = matches at any depth. dir/ endings scope to that
+    # directory. Exact-path matches (root-anchored or any-depth) require a
+    # PATH-BOUNDARY, so `/tests/login.py` no longer swallows
+    # `tests/login.py.bak` (prefix without boundary).
+    anchored = pattern.startswith("/")
     pat = pattern.lstrip("/")
     starred = "*" in pat
-    p = pat[:-1] if pat.endswith("/") else pat
+    ends_dir = pat.endswith("/")
+    p = pat.rstrip("/")
     if starred:
-        rx = "^" + ".*".join(re.escape(seg) for seg in p.split("*")) + "$"
+        rx = ("^" if anchored else "(^|.*/)") + ".".join(re.escape(seg) for seg in p.split("*"))
+        rx += "(/.*)?$" if ends_dir else "$"
         return re.match(rx, file_path) is not None
-    if pattern.endswith("/"):
-        return file_path.startswith(p + "/") or ("/" + p + "/") in file_path
-    return file_path.startswith(p) or ("/" + p) in file_path
+    if ends_dir:
+        return file_path.startswith(p + "/") if anchored else (file_path.startswith(p + "/") or ("/" + p + "/") in file_path + "/")
+    # exact path: equal, or an exact path SEGMENT boundary match
+    if anchored:
+        return file_path == p or file_path.startswith(p + "/")
+    return file_path == p or file_path.startswith(p + "/") or file_path.endswith("/" + p) or ("/" + p + "/") in file_path
 
 
 def owners_for_file(rules: list, file_path: str):
@@ -909,32 +936,53 @@ def owners_for_file(rules: list, file_path: str):
 
 
 def resolve_owners(report_dir, test):
-    """CODEOWNERS for a test row (mtime-cached per process)."""
+    """CODEOWNERS for a test row (mtime-cached per process).
+
+    Threads 02/26: GitHub consults the FIRST existing file among
+    `.github/CODEOWNERS`, root `CODEOWNERS`, `docs/CODEOWNERS` — later files
+    never contribute rules. And spec_file is a basename: keep the repo-relative
+    directory (suiteName/cwd hints) so `/tests/auth/` rules can match.
+    """
     import os as _os
-    candidates = [
+    base_candidates = [
         _os.path.join(report_dir, ".github", "CODEOWNERS"),
         _os.path.join(_os.path.dirname(report_dir.rstrip("/") or "."), ".github", "CODEOWNERS"),
-        _os.path.join(report_dir, "docs", "CODEOWNERS"),
         _os.path.join(report_dir, "CODEOWNERS"),
+        _os.path.join(_os.path.dirname(report_dir.rstrip("/") or "."), "CODEOWNERS"),
+        _os.path.join(report_dir, "docs", "CODEOWNERS"),
         ".github/CODEOWNERS",  # repo-root fallback when report dir != repo root
+        "CODEOWNERS",
+        "docs/CODEOWNERS",
     ]
-    key = test.get("spec_file") or test.get("name") or ""
-    if not key:
-        return None
-    for c in candidates:
+    authoritative = None
+    for c in base_candidates:
         try:
             st = _os.stat(c)
             if not (st.st_mode & 0o170000) == 0o100000:  # regular file
                 continue
         except OSError:
             continue
-        if _CODEOWNERS_CACHE["path"] != c or _CODEOWNERS_CACHE["mtime"] != st.st_mtime:
-            with open(c, "r", encoding="utf-8") as fh:
-                _CODEOWNERS_CACHE.update(path=c, mtime=st.st_mtime, rules=parse_codeowners(fh.read()))
-        owners = owners_for_file(_CODEOWNERS_CACHE["rules"], key)
-        if owners:
-            return owners
-    return None
+        authoritative = c  # FIRST hit wins; do NOT fall through to later files
+        break
+    if not authoritative:
+        return None
+    key = test.get("spec_file") or test.get("name") or ""
+    if not key:
+        return None
+    # 26: rebuild a repo-relative lookup path when only a basename survived.
+    # The plugin embeds the suite path in `name` (" > Chrome Project > scenarios.spec.js")
+    # and suiteName carries the project dir; prefer an explicit repo-path field
+    # when the reporter provides one.
+    rel = (test.get("file") or test.get("testFilePath") or "")
+    lookup = rel or key
+    try:
+        st2 = _os.stat(authoritative)
+        if _CODEOWNERS_CACHE["path"] != authoritative or _CODEOWNERS_CACHE["mtime"] != st2.st_mtime:
+            with open(authoritative, "r", encoding="utf-8") as fh:
+                _CODEOWNERS_CACHE.update(path=authoritative, mtime=st2.st_mtime, rules=parse_codeowners(fh.read()))
+        return owners_for_file(_CODEOWNERS_CACHE["rules"], lookup)
+    except OSError:
+        return None
 
 def t_brief(report, args):
     s = t_summary(report)
@@ -1079,22 +1127,37 @@ TOOL_FUNCS = {
 
 
 def _resource_runs():
-    """history runs including the CURRENT report as the newest entry."""
+    """history runs + current report as newest, DEDUPED (thread 03/28):
+    generate-trend copies the current report into history unchanged (same run
+    id), so a resource window must not count that run twice. Returns
+    (runs, state); state flags live-report status for payload routing."""
     all_runs = list(_load_history_runs())
     report = _load_report()
+    newest_id = (all_runs[-1].get("run") or {}).get("id") if all_runs else None
     if report is not None:
+        cur_id = (report.get("run") or {}).get("id")
+        if cur_id and cur_id == newest_id:
+            return all_runs, {"current_is_archived": True}
         all_runs.append(report)
-    return all_runs
+        return all_runs, {}
+    return all_runs, {"no_current": True}
 
 
 def _resource_payload(uri: str):
-    runs = _resource_runs()
+    # Zero-total guards apply here too: t_summary is only reached when the
+    # chosen run actually has counts (thread 01).
+    runs, state = _resource_runs()
     if not runs:
         return None
+    # current-report-only URIs answer from the LATEST ARCHIVE when the live
+    # report file is absent (no_current), so clients still get a summary;
+    # `report/current` alone refuses to masquerade an archive as current.
     newest = runs[-1]
+    live_current = not (state.get("no_current") or state.get("current_is_archived"))
     r = newest.get("run") or {}
-    summary = t_summary(newest)
     if uri == "pulse://summary/latest":
+        if not r.get("totalTests"):
+            return None  # empty run — no fabricated summary
         return {
             "totalTests": r.get("totalTests", 0), "passed": r.get("passed", 0),
             "failed": r.get("failed", 0), "skipped": r.get("skipped", 0),
@@ -1104,8 +1167,13 @@ def _resource_payload(uri: str):
     if uri == "pulse://runs/latest":
         return newest
     if uri == "pulse://trends/recent":
-        return t_trends(newest, {"runs": 10})
+        # Window over archives only when current is archived (already in runs);
+        # t_trends re-appends the current report — feed it the DEDUPED view.
+        window = runs[-10:] if state.get("current_is_archived") else runs
+        return t_trends(window[-1] if window else newest, {"runs": 10}) if window else None
     if uri == "pulse://report/current":
+        if not live_current:
+            return None
         return newest
     if uri.startswith("pulse://trace/"):
         test_id = uri[len("pulse://trace/"):]
@@ -1118,8 +1186,23 @@ def _resource_payload(uri: str):
 # ---------------------------------------------------------------- JSON-RPC stdio
 
 def _send(obj):
+    # HTTP mode: route into the per-request capture; stdio: write the line.
+    tls = getattr(_CAPTURE_TLS, "fn", None)
+    if tls is not None:
+        tls(obj)
+        return
     sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
     sys.stdout.flush()
+
+
+import threading as _threading
+_CAPTURE_TLS = _threading.local()
+
+
+def _build_capturing_send(buf):
+    def _capture(obj):
+        buf.append(obj)
+    return _capture
 
 def _result(id_, payload):
     text = json.dumps(payload, ensure_ascii=False)
@@ -1131,13 +1214,13 @@ def handle(msg):
     if method == "initialize":
         _send({"jsonrpc": "2.0", "id": mid, "result": {
             "protocolVersion": PROTOCOL_VERSION,
-            "capabilities": {"tools": {}, "prompts": {}},
+            "capabilities": {"tools": {}, "prompts": {}, "resources": {}},
             "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
         }})
     elif method == "notifications/initialized":
         pass
     elif method == "resources/list":
-        runs = _resource_runs()
+        runs, _state = _resource_runs()
         resources = [
             {"uri": "pulse://summary/latest", "name": "Latest run summary", "mimeType": "application/json"},
             {"uri": "pulse://runs/latest", "name": "Latest run archive", "mimeType": "application/json"},
@@ -1147,7 +1230,9 @@ def handle(msg):
         if runs:
             for t in (runs[-1].get("results") or [])[:50]:
                 if t.get("tracePath"):
-                    resources.append({"uri": f"pulse://trace/{t['id']}", "name": f"Trace: {t.get('name') or t['id']}", "mimeType": "application/zip"})
+                    # Read returns JSON metadata (testId + tracePath), not the
+                    # binary itself — advertise honestly (thread 29).
+                    resources.append({"uri": f"pulse://trace/{t['id']}", "name": f"Trace: {t.get('name') or t['id']}", "mimeType": "application/json"})
         _send({"jsonrpc": "2.0", "id": mid, "result": {"resources": resources}})
     elif method == "resources/read":
         uri = (msg.get("params") or {}).get("uri", "")
@@ -1288,25 +1373,26 @@ class _McpHttpHandler(BaseHTTPRequestHandler):
         # notifications (no id) → 202 empty per message; requests → route
         only_notifications = all(not isinstance(m, dict) or "id" not in m for m in batch)
         responses = []
-        for m in batch:
-            if not isinstance(m, dict) or "id" not in m:
+        for msg in batch:
+            if not isinstance(msg, dict) or "id" not in msg:
                 try:
-                    handle(m)  # side-effectful notifications still processed
+                    handle(msg)  # side-effectful notifications still processed
                 except Exception:
                     pass
                 continue
-            _responses = []
-            orig_send = _send
-
-            def _capture(obj, _buf=_responses, _orig=orig_send):
-                _buf.append(obj)
-
-            globals()["_send"] = _capture
+            # thread-local reply capture: each request carries its own buffer
+            # (no global _send swap — two POSTs running concurrently on
+            # ThreadingHTTPServer must not append to each other's buffer).
+            buf = []
+            _capture = _build_capturing_send(buf)
             try:
-                handle(m)
+                _CAPTURE_TLS.buf = buf
+                _CAPTURE_TLS.fn = _capture
+                handle(msg)
             finally:
-                globals()["_send"] = orig_send
-            responses.extend(_responses)
+                _CAPTURE_TLS.buf = None
+                _CAPTURE_TLS.fn = None
+            responses.extend(buf)
 
         sess = _SESSIONS.get(session_id)
         # streamable-HTTP: responses go back on the POST body; also enqueue for SSE replays
@@ -1356,7 +1442,10 @@ class _McpHttpHandler(BaseHTTPRequestHandler):
         self.send_header("Cache-Control", "no-cache")
         self.send_header("Connection", "keep-alive")
         self.end_headers()
-        idx = 0
+        # Fresh streams start at the END of the message buffer: POST already
+        # delivered its responses synchronously, so replaying them here would
+        # duplicate. Only notifications pushed after connect are streamed.
+        idx = len(sess.messages)
         with _SSE_LOCK:
             SSE_CLIENTS.append(("push", self.wfile))
         try:
@@ -1376,16 +1465,10 @@ class _McpHttpHandler(BaseHTTPRequestHandler):
                     continue
                 if sess.new_event.wait(timeout=3.0):
                     sess.new_event.clear()
-                else:
-                    with _SSE_LOCK:
-                        gone = [c for c in SSE_CLIENTS if c[1] is self.wfile]
-                        for g in gone:
-                            try:
-                                SSE_CLIENTS.remove(g)
-                            except ValueError:
-                                pass
-                    self.wfile.write(b": keep-alive\n\n")
-                    self.wfile.flush()
+                # stay registered while heartbeating — the watcher pushes to
+                # SSE_CLIENTS only (33); never unregister a live stream here.
+                self.wfile.write(b": keep-alive\n\n")
+                self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError):
             pass
         finally:
@@ -1395,12 +1478,26 @@ class _McpHttpHandler(BaseHTTPRequestHandler):
                 except ValueError:
                     pass
 
-    # ---- DELETE: close session ----
+    # ---- DELETE: close session (and any open SSE stream riding it) ----
     def do_DELETE(self):
         session_id = self.headers.get("Mcp-Session-Id")
         with _SESSIONS_LOCK:
             existed = _SESSIONS.pop(session_id, None) is not None if session_id else False
+        if existed:
+            with _SSE_LOCK:
+                for entry in list(SSE_CLIENTS):
+                    w = entry[1]
+                    try:
+                        w.write(b"event: close\ndata: {}\n\n")
+                        w.flush()
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        pass
+                    try:
+                        SSE_CLIENTS.remove(entry)
+                    except ValueError:
+                        pass
         self.send_response(200 if existed else 404)
+        self.send_header("Content-Length", "0")
         self.end_headers()
 
     def log_message(self, *a):

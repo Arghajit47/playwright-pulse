@@ -3,7 +3,7 @@ name: windows-smoke
 on:
   push:
     branches: ["**"]
-  pull_request
+  pull_request:
 
 jobs:
   gate-notify-windows:
@@ -56,7 +56,9 @@ jobs:
         shell: pwsh
         run: |
           generate-trend --outputDir fixture --export csv
+          if ($LASTEXITCODE -ne 0) { throw "csv export failed" }
           generate-trend --outputDir fixture --export png
+          if ($LASTEXITCODE -ne 0) { throw "png export failed" }
           if (-not (Test-Path fixture/pulse-trends.png)) { throw "png missing" }
 
       - name: MCP stdio handshake
