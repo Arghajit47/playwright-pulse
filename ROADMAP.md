@@ -40,6 +40,6 @@ Status legend: `[ ] idea` — `[~] sketched` — `[x] shipped`.
 
 ## Infra/ops
 
-- [ ] **Report hosting** — `pulse publish --gh-pages|--s3-bucket`: static report is already self-contained; needs a pusher only.
+- [x] **Report hosting** — `pulse-publish` (JS 0.3.7, PY next release): gh-pages via per-invocation temp worktree with ls-remote-first branch selection (remote → rebuild on top, history preserved; prior ref → reused; else orphan), `--dry-run` verification, `--s3-bucket` aws sync. Verified end-to-end vs a real consumer repo — two consecutive real pushes, Pages URL live.
 - [ ] **`npm pkg fix`** — normalize repository.url (cosmetic, fold into next npm release).
 - [~] **Windows CI lane** — `.github/workflows/windows-smoke.yml` added (syntax ×5 scripts, gate PASS on pwsh-built fixture, annotations render, MCP stdio handshake; validated on the local fixture — green run lands on push). Previously macOS+Linux only.** — gate/notify verified on macOS + Linux only so far.
