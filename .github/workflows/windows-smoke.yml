@@ -26,9 +26,14 @@ jobs:
             "scripts/pulse-notify.mjs",
             "scripts/generate-trend.mjs",
             "scripts/pulse-mcp-server.mjs",
-            "scripts/pulse-publish.mjs"
+            "scripts/merge-pulse-report.mjs"
           )
-          foreach ($s in $scripts) { node --check $s }
+          foreach ($s in $scripts) {
+            node --check $s
+            # node --check failing does NOT stop a pwsh foreach — a later
+            # successful check overwrites $LASTEXITCODE. Fail immediately (2423).
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
           Write-Host "syntax ok on windows"
 
       - name: Build a fixture report + archive

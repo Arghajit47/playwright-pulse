@@ -13,7 +13,7 @@ Status legend: `[ ] idea` — `[~] sketched` — `[x] shipped`.
 
 ## MCP surface
 
-- [x] **Resources + subscriptions** — trace resources + runs/latest SSE push verified (archive → resourceUpdated 700f4ab) — `resources/list` returns `[]` today; expose `pulse://report/current`, `pulse://trends/<window>`, `pulse://trace/<testId>`; subscribe agents to `pulse://runs/latest` push on archive.
+- [x] **Resources + subscriptions** — five resources live (`pulse://summary/latest`, `pulse://runs/latest`, `pulse://trends/recent`, `pulse://report/current`, `pulse://trace/&lt;id&gt;`); `resources/list` returns them; SSE push on archive add/replace/delete (watcher follows `PULSE_HISTORY_DIR`).
 - [x] **`pulse_get_trends --group-by project|browser`** — 1f462e7, worst-first slices w/ pass rate — trends sliced by Playwright project, browser, or custom `pulse_description`.
 - [x] **`pulse_predict`** — least-squares pass-rate fit, breach-in-N-runs when floor given (0421e14). Honest verdicts: improving/degrading/flat; no projection from flat data (caught live: degrading slope −2.86 was mislabeled 'flat' in v1).
 - [x] **`pulse_brief --format md|slack|html`** — 700f4ab, one formatter, three skins — same brief, ready-to-paste renderings.
@@ -35,7 +35,7 @@ Status legend: `[ ] idea` — `[~] sketched` — `[x] shipped`.
 ## Parity track (cheap, immediate)
 
 - [ ] Python stability score → weighted (flaky ×0.5) to match JS 0.3.6 formula (JS 75 vs PY 56 on identical fixture this week).
-- [ ] JS `pulse-notify` → GitLab + Bitbucket providers (PY 1.0.2 already ships them; port up).
+- [x] JS `pulse-notify` → GitLab + Bitbucket providers (ported from PY 1.0.2): multi-host detection (URL + SCP remotes), marker-keyed comment upsert per provider, GitLab note pagination, Bitbucket version-guarded edits.
 - [x] `pulse_inspect_trace` depth — `traceDepth` arg (1–200, default 30) (cap is first 30 timeline actions today) + auto-expand inside `pulse_diagnose`.
 
 ## Infra/ops

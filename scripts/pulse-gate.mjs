@@ -290,14 +290,27 @@ async function main() {
       .sort((a, b) => a - b);
     // The current run's own archive counts as history everywhere EXCEPT as its
     // own baseline/drift evidence — generate-trend writes it before the gate
-    // reads, so the newest archive IS this run. Drop it by timestamp proximity
-    // (≤2s skew tolerance vs the report's run.timestamp).
+    // reads, so the newest archive IS this run. Drop it by IDENTITY: an
+    // archive whose embedded run.timestamp equals the report's run.timestamp
+    // is the same run (timestamp-proximity alone could drop a genuine baseline
+    // written one second earlier — CodeRabbit 2427). Fall back to proximity
+    // only for archives that predate embedded timestamps.
     const currentTs0 = report.run?.timestamp ? new Date(report.run.timestamp).getTime() : null;
     if (currentTs0 != null && history.length > 0) {
-      const newest = history[history.length - 1];
-      if (Math.abs(newest - currentTs0) <= 2000) {
-        history = history.slice(0, -1);
+      let dropIdx = -1;
+      for (let i = history.length - 1; i >= 0 && dropIdx < 0; i--) {
+        try {
+          const arch = JSON.parse(
+            await fs.readFile(path.join(historyDir, `${HISTORY_FILE_PREFIX}${history[i]}.json`), "utf-8")
+          );
+          const archTs = arch?.run?.timestamp ? new Date(arch.run.timestamp).getTime() : null;
+          if (archTs === currentTs0) dropIdx = i;
+        } catch { /* unreadable archive — leave it to history */ }
       }
+      if (dropIdx < 0 && Math.abs(history[history.length - 1] - currentTs0) <= 2000) {
+        dropIdx = history.length - 1; // legacy archive without embedded ts
+      }
+      if (dropIdx >= 0) history = history.filter((_, i) => i !== dropIdx);
     }
   } catch { /* no history yet */ }
 

@@ -1143,7 +1143,7 @@ async function toolPredict(args) {
     verdict: breach
       ? breach.runsToFloor <= 3
         ? `Pass rate degrading at ${Math.round(Math.abs(slope) * 100) / 100} pts/run — floor ${breach.floor}% breached in ~${breach.runsToFloor} run(s) at current pace.`
-        : `Pass rate degrading at ${Math.round(Math.abs(slope) * 100) / 100} pts/run — projecting floor ${breach.floor}% in ~${breach.runsToFloor} run(s); far outside this ${perRun.length}-run window.`
+        : `Pass rate degrading at ${Math.round(Math.abs(slope) * 100) / 100} pts/run — projecting floor ${breach.floor}% in ~${breach.runsToFloor} run(s); far outside this ${n}-run window.`
       : slope > 1e-6
         ? "Pass rate improving — no projected breach."
         : slope < -1e-6
@@ -2344,8 +2344,13 @@ async function startHttpServer(port) {
   });
   // Identity = file→mtime map: detects ADDITIONS *and* REPLACEMENTS (retention
   // keeps 15 — count-based watching goes blind once pruning starts) (1869).
+  // Same directory contract as reads: PULSE_HISTORY_DIR steers the watcher
+  // wherever the archives actually live, so subscribers never miss updates
+  // when the baseline sits outside the report dir (2411).
   let lastSnapshot = null;
-  const watchDir = path.join(reportDir || process.cwd(), "history");
+  const watchDir = process.env.PULSE_HISTORY_DIR
+    ? path.resolve(process.env.PULSE_HISTORY_DIR)
+    : path.join(reportDir || process.cwd(), "history");
   const watcher = setInterval(async () => {
     try {
       const files = (await fs.readdir(watchDir)).filter((f) => f.startsWith("trend-") && f.endsWith(".json"));
@@ -2356,7 +2361,7 @@ async function startHttpServer(port) {
           snapshot.set(f, `${st.mtimeMs}:${st.size}`);
         } catch { /* raced a delete */ }
       }
-      if (lastSnapshot && files.length > 0) {
+      if (lastSnapshot) {
         const changed =
           snapshot.size !== lastSnapshot.size ||
           [...snapshot].some(([f, id]) => lastSnapshot.get(f) !== id);
@@ -2404,24 +2409,34 @@ function parseCodeowners(text) {
 function normalizeOwnerPattern(pat) {
   // GitHub CODEOWNERS: leading "/" anchors to repo root; no leading slash =
   // matches at any depth (gitignore-style). "/dir/" form = directory.
-  if (pat.startsWith("/")) return pat.slice(1);
-  return pat;
+  // The anchored flag rides along so matching can honor root anchoring (2424).
+  if (pat.startsWith("/")) return { rooted: true, pat: pat.slice(1) };
+  return { rooted: false, pat };
 }
 
 function ownerPatternMatches(pattern, filePath) {
-  // Supported forms: exact path, dir/ (matches anything under it, any depth),
-  // and single-* globs ("*.spec.js", "src/*"). Substring anchors keep it
-  // predictable: reports store repo-relative spec paths.
-  const p = pattern.endsWith("/") ? pattern.slice(0, -1) : pattern;
+  // pattern is { rooted, pat } from normalizeOwnerPattern.
+  // Supported forms: exact path, dir/ (matches anything under it), and
+  // single-* globs ("*.spec.js", "src/*"). Rooted patterns must match from
+  // the repo root (no nested-directory false positives); unrooted patterns
+  // keep gitignore-style any-depth semantics.
+  const { rooted, pat } = pattern;
+  const p = pat.endsWith("/") ? pat.slice(0, -1) : pat;
   if (p.includes("*")) {
     const rx = new RegExp(
       "^" + p.split("*").map((x) => x.replace(/[.+^${}()|[\]\\]/g, "\\$&")).join(".*") + "$"
     );
-    return rx.test(filePath);
+    return rooted ? rx.test(filePath) : rx.test(filePath) || filePath.includes("/" + p.split("*")[0]);
   }
-  if (pattern.endsWith("/")) return filePath.startsWith(p + "/") || filePath.includes("/" + p + "/");
+  if (pat.endsWith("/")) {
+    return rooted
+      ? filePath.startsWith(p + "/")
+      : filePath.startsWith(p + "/") || filePath.includes("/" + p + "/");
+  }
   // dir-or-file prefix: "src/lib" matches src/lib/x.ts and src/lib.ts
-  return filePath.startsWith(p) || filePath.includes("/" + p);
+  return rooted
+    ? filePath.startsWith(p)
+    : filePath.startsWith(p) || filePath.includes("/" + p);
 }
 
 function ownersForFile(rules, filePath) {
@@ -2446,9 +2461,12 @@ async function resolveOwners(dir, test) {
       const st = await fs.stat(c);
       if (!st.isFile()) continue;
       if (CODEOWNERS_CACHE.path !== c || CODEOWNERS_CACHE.mtimeMs !== st.mtimeMs) {
+        // Parse BEFORE assigning cache identity: concurrent readers must never
+        // observe a valid-looking cache with empty/stale rules (2425).
+        const rules = parseCodeowners(await fs.readFile(c, "utf-8"));
         CODEOWNERS_CACHE.path = c;
         CODEOWNERS_CACHE.mtimeMs = st.mtimeMs;
-        CODEOWNERS_CACHE.rules = parseCodeowners(await fs.readFile(c, "utf-8"));
+        CODEOWNERS_CACHE.rules = rules;
       }
       const key = test.spec_file || test.name || "";
       const owners = ownersForFile(CODEOWNERS_CACHE.rules, key);

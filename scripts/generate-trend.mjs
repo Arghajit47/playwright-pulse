@@ -232,7 +232,11 @@ argIndex("--export") >= 0 &&
   })();
 
 function csvCell(v) {
-  const str = String(v ?? "");
+  let str = String(v ?? "");
+  // OWASP CSV injection: a leading formula character (=+-@ plus tab/CR)
+  // would execute in spreadsheet software. Neutralize before quoting —
+  // quoting alone does not defang the prefix (2424-era CodeRabbit).
+  if (/^[=+\-@\t\r]/.test(str)) str = `'${str}`;
   return /["\n,]/.test(str) ? '"' + str.replace(/"/g, '""') + '"' : str;
 }
 

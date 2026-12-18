@@ -47,7 +47,11 @@ const has = (f) => args.includes(f);
 function curlJson(url, opts = {}) {
   const cmd = ["curl", "-s", "--fail-with-body", "-w", "\n%{http_code}", "-X", opts.method || "GET", ...["-H", "Accept: application/vnd.github+json"]];
   for (const [k, v] of Object.entries(opts.headers || {})) cmd.push("-H", `${k}: ${v}`);
-  if (opts.body) cmd.push("--data", JSON.stringify(opts.body));
+  if (opts.body) {
+    // GitLab/Bitbucket PUT/POST bodies are JSON: curl's --data alone declares
+    // form-urlencoded, which both providers reject (2431).
+    cmd.push("-H", "Content-Type: application/json", "--data", JSON.stringify(opts.body));
+  }
   cmd.push(url);
   // "execFileSync" throws on nonzero curl exit — its message contains the FULL
   // command line including the Authorization header. Redact before surfacing.
@@ -92,11 +96,26 @@ function gitRemoteUrl() {
 // ---- multi-provider model (ported from PY 1.0.2 pulse_notify.py) ----
 const PROVIDERS = ["github", "gitlab", "bitbucket"];
 
+function gitRemoteHost(url) {
+  // Parse the HOST out of both URL-style and SCP-style remotes — substring
+  // matching misroutes lookalike paths (code.example/github.com/...) (2428).
+  try {
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(url)) return new URL(url).hostname.toLowerCase();
+    const m = url.match(/^[^@]+@([^:/]+):/); // git@host:path SCP form
+    return m ? m[1].toLowerCase() : null;
+  } catch {
+    return null;
+  }
+}
+
 function detectProvider() {
   const url = gitRemoteUrl();
-  if (url.includes("github.com")) return "github";
-  if (url.includes("gitlab")) return "gitlab";
-  if (url.includes("bitbucket.org")) return "bitbucket";
+  if (!url) return null;
+  const host = gitRemoteHost(url);
+  if (!host) return null;
+  if (host === "github.com" || host.endsWith(".github.com")) return "github";
+  if (host.includes("gitlab")) return "gitlab";
+  if (host === "bitbucket.org" || host.endsWith(".bitbucket.org")) return "bitbucket";
   return null;
 }
 
@@ -117,7 +136,12 @@ function providerRepoSlug(provider) {
   const url = gitRemoteUrl();
   if (provider === "gitlab") {
     if (process.env.CI_PROJECT_ID) return process.env.CI_PROJECT_ID;
-    const m = url.match(/gitlab[^/]*\/:\/(.+?)(?:\.git)?$/) || url.match(/gitlab[.][^/]*\/(.+?)(?:\.git)?$/);
+    // URL-style (https://gitlab.com/group/project.git), self-hosted subpaths,
+    // and SCP-style (git@gitlab.com:group/project.git) must all preserve the
+    // full group/subgroup namespace (2429).
+    const m =
+      url.match(/:\/\/[^/]+\/+(.+?)(?:\.git)?\/?$/) ||
+      url.match(/^[^@]+@[^:/]+:(.+?)(?:\.git)?\/?$/);
     if (!m) {
       console.error(chalk.red("pulse-notify: could not derive a GitLab project path from the origin remote"));
       process.exit(2);
@@ -166,10 +190,19 @@ function authToken() {
 // Emits ::error workflow commands (file,line::message) — GitHub renders them
 // as file annotations on the PR/commit without any app-token plumbing.
 async function doAnnotations(dir) {
-  // Same filename the reporter wrote (playwright.config outputFile aware, 1880).
+  // Same dir AND filename the reporter wrote: config-reader resolves
+  // playwright.config outputFile/outputDir so users don't repeat their
+  // config through flags (2432).
+  let resolveDir = dir || process.env.PULSE_REPORT_DIR || null;
+  if (!resolveDir) {
+    try {
+      const { getOutputDir } = await import("./config-reader.mjs");
+      resolveDir = await getOutputDir(null);
+    } catch { /* no config — default below */ }
+  }
   const filename = await resolveReportFilename();
   const reportPath = path.join(
-    dir || process.env.PULSE_REPORT_DIR || "pulse-report",
+    resolveDir || "pulse-report",
     filename
   );
   let data;
@@ -180,6 +213,10 @@ async function doAnnotations(dir) {
     process.exit(2);
   }
   const bad = (data.results || []).filter((t) => {
+    // A recovered flake records outcome "flaky" even when the FINAL attempt
+    // passed — classify the flaky outcome BEFORE the last-run-wins final
+    // status, or green-with-history rows vanish from the annotation set (2434).
+    if (t.outcome === "flaky" || t.status === "flaky") return true;
     const st = t.final_status || t.status;
     return st === "failed" || st === "flaky";
   });
@@ -351,8 +388,10 @@ async function doPrComment(dir) {
     // Explicitness over guessing: an unrecognized origin host is an error, not
     // a silent github assumption (tokens would leak to the wrong API host).
     const url = gitRemoteUrl();
-    if (url && !/github\.com[:/]/.test(url) && !url.includes("gitlab") && !url.includes("bitbucket.org")) {
-      console.error(chalk.red(`pulse-notify: origin remote ${url.split("://")[1]?.split("/")[0] ?? url} is not github/gitlab/bitbucket — pass --provider explicitly`));
+    const host = url ? gitRemoteHost(url) : null;
+    // hostname ONLY in the diagnostic — a raw remote can embed user:pass (2430)
+    if (url && host && !host.includes("gitlab") && !host.includes("bitbucket") && host !== "github.com" && !host.endsWith(".github.com")) {
+      console.error(chalk.red(`pulse-notify: origin remote host ${host} is not github/gitlab/bitbucket — pass --provider explicitly`));
       process.exit(2);
     }
   }
@@ -405,7 +444,7 @@ async function doPrComment(dir) {
     const hit = comments.find((c) => (c.content?.raw || "").trim().startsWith(marker));
     if (hit) {
       const cur = curlJson(`${api}/pullrequests/${pr}`, { headers });
-      curlJson(`${api}/pullrequests/comments/${hit.id}`, {
+      curlJson(`${api}/pullrequests/${pr}/comments/${hit.id}`, {
         method: "PUT", headers,
         body: { content: { raw: body }, version: cur.version },
       });
@@ -417,10 +456,18 @@ async function doPrComment(dir) {
     return;
   }
   if (provider === "gitlab") {
-    // GitLab: MR notes (100/page); update via PUT on the note id.
-    const notes = curlJson(`${api}/merge_requests/${pr}/notes?per_page=100`, { headers });
-    const arr = Array.isArray(notes) ? notes : notes.body || [];
-    const hit = arr.find((n) => (n.body || "").trim().startsWith(marker));
+    // GitLab: MR notes — follow pagination so a marker older than the first
+    // page still resolves to an UPDATE, not a duplicate POST (2433).
+    let notes = [];
+    let page = 1;
+    for (;;) {
+      const res = curlJson(`${api}/merge_requests/${pr}/notes?per_page=100&page=${page}`, { headers });
+      const arr = Array.isArray(res) ? res : res.body || [];
+      notes.push(...arr);
+      if (!Array.isArray(arr) || arr.length < 100) break;
+      page++;
+    }
+    const hit = notes.find((n) => (n.body || "").trim().startsWith(marker));
     if (hit) {
       curlJson(`${api}/merge_requests/${pr}/notes/${hit.id}`, { method: "PUT", headers, body: { body } });
       console.log(chalk.green(`pulse-notify: updated GitLab MR !${pr} note ${hit.id}`));
