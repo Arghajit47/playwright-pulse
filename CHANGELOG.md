@@ -4,15 +4,14 @@
 
 **🚀 Update Highlights**
 
-- **✨ New: `pulse-publish` — self-contained report hosting (roadmap item 20)**: one command publishes a report directory anywhere. **gh-pages mode** (default) stages the report into a temp git worktree and force-pushes the publish branch — branch selection is ls-remote-first: remote branch exists → fetched and rebuilt on top (history preserved, never rewound), prior-run local ref → reused (idempotent re-runs), otherwise a fresh orphan. Failures never poison the checkout, and a prior publish no longer makes the next one die on "branch already exists"; the worktree is unique per invocation and always cleaned up. **S3 mode**: `--s3-bucket` (+ optional `--prefix`) shells to `aws s3 sync --delete`. `--dry-run` verifies the staged worktree and exits without pushing. Prints the live GitHub Pages URL on push.
 - **🔒 MCP hardening (mcp-server)**: trace attachment sandbox rejects symlink-chain escapes; session ids validated AFTER an expiry sweep in POST/GET/DELETE (framed 404s, every error carries Content-Length); loopback bind auto-trusts localhost browser origins (port stripped before compare — `localhost:5173` works, non-allowlisted hosts 403); history watcher follows `PULSE_HISTORY_DIR` like reads; deleting the last archive pushes an empty-snapshot notification.
 - **✨ Gate/notify/trends fixes**: gate rejects unknown args (exit 2), casts policy/flag operands safely (bad values are config errors, not tracebacks), honors explicit `--drift-pct 0` and policy-file `requireBaseline`; notify split HTTP-status vs transport errors with clean diagnostics, accepts `--pulse-output-dir` from ini files (`=` and space syntax), fails fast when curl is missing; trends CSV guards OWASP formula injection (cells starting `=+-@` are neutralized) and the PNG trend chart always samples the newest run (oldest rows even out, newest bar never silently dropped).
 - **📌 Reporter**: spec file paths are repo-relative (fallback basename) in annotations and CODEOWNERS routing.
 
 **🧪 Verification (0.3.7)**
 
-- End-to-end against a real consumer project (juliaHub-assignment, 67 tests: 32 passed / 7 failed / 1 flaky): reporter JSON (retryHistory, ANSI errorMessage, custom logo), `generate-report` HTML (2.3 MB, charts + failures rendered), `generate-trend` archives + csv/json, `pulse-gate` PASS exit 0, stdio MCP 13 tools (`stabilityScore` 88 across 9 archives), `pulse-notify --annotations` (8 annotations), shard `merge-pulse-report` (2×67 → 134 rows), two consecutive real `pulse-publish` pushes to gh-pages (content byte-verified) and the Pages URL serving 200.
-- Local build parity: tarball vs registry 0.3.6 diffed per artifact (reporter 8 lines, gate 241, mcp 774, notify 341, trends 122, + pulse-publish new).
+- End-to-end against a real consumer project (juliaHub-assignment, 67 tests: 32 passed / 7 failed / 1 flaky): reporter JSON (retryHistory, ANSI errorMessage, custom logo), `generate-report` HTML (2.3 MB, charts + failures rendered), `generate-trend` archives + csv/json, `pulse-gate` PASS exit 0, stdio MCP 13 tools (`stabilityScore` 88 across 9 archives), `pulse-notify --annotations` (8 annotations), shard `merge-pulse-report` (2×67 → 134 rows).
+- Local build parity: tarball vs registry 0.3.6 diffed per artifact (reporter 8 lines, gate 241, mcp 774, notify 341, trends 122).
 
 ## **Version 0.3.6**
 

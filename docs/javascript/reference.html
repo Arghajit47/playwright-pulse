@@ -105,14 +105,6 @@
               <h2>Version 0.3.7</h2>
         <ul>
           <li>
-            <strong>New Feature:</strong>
-            <b>pulse-publish — self-contained report hosting</b>: publish a report dir to
-            gh-pages (ls-remote-first branch rebuild — history preserved, idempotent
-            re-runs, unique temp worktree always cleaned) or S3
-            (<code>--s3-bucket</code>, aws s3 sync). <code>--dry-run</code> verifies
-            without pushing.
-          </li>
-          <li>
             <strong>Security:</strong>
             <b>MCP server hardening</b>: trace-attachment sandbox rejects symlink-chain
             escapes; session ids validated after an expiry sweep (framed 404s, every

@@ -296,32 +296,6 @@
             <code>BITBUCKET_PR_ID</code> (Bitbucket).
           </li>
         </ul>
-        <h4>pulse-publish <small style="color:#b45309">(ships with 1.0.3 — on the dev branch today)</small></h4>
-        <ul>
-          <li>
-            <strong>Purpose:</strong> Host a self-contained report directory anywhere —
-            one command publish. <strong>gh-pages mode</strong> (default) stages the
-            report into a per-invocation temp git worktree and force-pushes the publish
-            branch; branch selection is <strong>ls-remote-first</strong> (remote branch →
-            fetch &amp; rebuild on top, history preserved; prior-run local ref → reused;
-            else fresh orphan), so consecutive publishes just work. The worktree is
-            removed on every exit path.
-          </li>
-          <li>
-            <strong>Commands:</strong>
-            <code>pulse-publish</code> ·
-            <code>pulse-publish --outputDir pulse-report</code> ·
-            <code>pulse-publish --dry-run</code> ·
-            <code>pulse-publish --s3-bucket my-bucket --prefix reports/</code>
-          </li>
-          <li>
-            <strong>Notes:</strong> <code>--dry-run</code> verifies the staged tree and
-            exits without committing or pushing (prints the file list).
-            <code>--s3-bucket --delete</code> requires <code>--prefix</code> (refusing to
-            wipe the bucket root); S3 pushes support <code>aws --dryrun</code> previews.
-            A bare flag with no operand is a config error (exit 2), never a traceback.
-          </li>
-        </ul>
       </section>
     </main>
   </div>

@@ -60,8 +60,7 @@
     "pulse-logo": "scripts/terminal-logo.mjs",
     "pulse-mcp": "scripts/pulse-mcp-server.mjs",
     "pulse-gate": "scripts/pulse-gate.mjs",
-    "pulse-notify": "scripts/pulse-notify.mjs",
-    "pulse-publish": "scripts/pulse-publish.mjs"
+    "pulse-notify": "scripts/pulse-notify.mjs"
   },
   "exports": {
     ".": {

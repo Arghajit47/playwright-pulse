@@ -393,36 +393,6 @@
             host's stored git credential.
           </li>
         </ul>
-        <h4>pulse-publish</h4>
-        <ul>
-          <li>
-            <strong>Purpose:</strong> Host a self-contained report directory anywhere —
-            one command publish. <strong>gh-pages mode</strong> (default) stages the
-            report into a temp git worktree, commits and force-pushes the publish
-            branch; branch selection is <strong>ls-remote-first</strong>: remote branch
-            exists → fetched and rebuilt on top (publish history preserved, never
-            rewound), a local ref from a previous run → reused (idempotent re-runs),
-            otherwise a fresh orphan. The worktree is unique per invocation and always
-            cleaned up — even on <code>--dry-run</code>.
-          </li>
-          <li>
-            <strong>Commands:</strong>
-            <code>npx pulse-publish</code> ·
-            <code>npx pulse-publish --outputDir pulse-report</code> ·
-            <code>npx pulse-publish --branch pages --message "report 2026-01"</code> ·
-            <code>npx pulse-publish --dry-run</code> ·
-            <code>npx pulse-publish --s3-bucket my-bucket --prefix reports/</code>
-          </li>
-          <li>
-            <strong>Notes:</strong> <code>--dry-run</code> verifies the staged tree and
-            exits without pushing (prints the JSON file list).
-            <code>--s3-bucket</code> shells to <code>aws s3 sync --delete</code> (awscli
-            on PATH). Prints the live GitHub Pages URL after a gh-pages push
-            (<code>https://&lt;owner&gt;.github.io/&lt;repo&gt;/</code>). Republishing
-            identical content succeeds (<code>--allow-empty</code> keeps the remote
-            timestamp moving).
-          </li>
-        </ul>
       </section>
     </main>
   </div>
