@@ -32,7 +32,7 @@ import { pathToFileURL } from "url";
 import { getReporterConfig } from "./config-reader.mjs";
 
 const SERVER_NAME = "playwright-pulse-mcp";
-const SERVER_VERSION = "0.3.6";
+const SERVER_VERSION = "0.3.7";
 const DEFAULT_PROTOCOL_VERSION = "2025-06-18";
 const HISTORY_SUBDIR = "history";
 const HISTORY_FILE_PREFIX = "trend-";

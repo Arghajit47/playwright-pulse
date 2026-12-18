@@ -9,8 +9,9 @@
  *  The report dir must be self-contained (default: pulse-report/ with
  *  playwright-pulse-report.json + html + attachments).
  */
-import { execFileSync } from "child_process";
+import { execFileSync, spawnSync } from "child_process";
 import * as fsSync from "fs";
+import os from "os";
 import path from "path";
 
 const argv = process.argv.slice(2);
@@ -41,6 +42,12 @@ function sh(cmd, args, opts = {}) {
     const detail = (e.stderr || e.message || "").split("\n")[0].slice(0, 200);
     throw new Error(`${cmd} ${args[0] || ""} failed: ${detail}`);
   }
+}
+
+// Non-throwing git probe (ls-remote / show-ref): returns {ok, stdout}.
+function spawnSyncOutput(cmd, args, opts = {}) {
+  const r = spawnSync(cmd, args, { encoding: "utf-8", stdio: ["ignore", "pipe", "pipe"], ...opts });
+  return { ok: r.status === 0, stdout: (r.stdout || "").toString() };
 }
 
 async function main() {
@@ -76,12 +83,28 @@ async function main() {
   }
   let remote = "origin";
   try { remote = sh("git", ["config", "--get", `branch.${process.env.PULSE_PUBLISH_BASE || "main"}.remote`]) || "origin"; } catch { /* default */ }
-  const worktree = path.join(repoRoot, ".pulse-publish-worktree");
+  const worktree = path.join(os.tmpdir(), `.pulse-publish-wt-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`);
   try {
     fsSync.rmSync(worktree, { recursive: true, force: true });
-    // orphan worktree on the publish branch without touching the checkout
     sh("git", ["worktree", "add", "--detach", worktree]);
-    sh("git", ["-C", worktree, "checkout", "--orphan", branch]);
+    // Branch selection (mirrors the PY port): the detached worktree MUST end
+    // ON the publication branch — `--orphan` fails when a prior publish left
+    // the local ref behind ("branch already exists"), and show-ref from a
+    // detached worktree sees parent-repo refs, so the ref must be CHECKED OUT.
+    let remoteHead = null;
+    const lsRemote = spawnSyncOutput("git", ["ls-remote", remote, branch], { cwd: worktree });
+    if (lsRemote.ok) remoteHead = (lsRemote.stdout.trim().split(/\s+/) || [null])[0];
+    if (remoteHead) {
+      // remote branch exists → fetch & rebuild on top (history preserved,
+      // never rewound by a fresh orphan force-push)
+      sh("git", ["fetch", remote, branch], { cwd: worktree });
+      sh("git", ["checkout", "-B", branch, "FETCH_HEAD"], { cwd: worktree });
+    } else if (spawnSyncOutput("git", ["show-ref", "--verify", `refs/heads/${branch}`], { cwd: worktree }).ok) {
+      // prior publish left the local ref → reuse it (idempotent re-runs)
+      sh("git", ["-C", worktree, "checkout", branch]);
+    } else {
+      sh("git", ["-C", worktree, "checkout", "--orphan", branch]);
+    }
     // replace worktree contents with the report dir
     for (const entry of fsSync.readdirSync(worktree)) {
       if (entry === ".git") continue;
@@ -91,15 +114,19 @@ async function main() {
     // worktree is inside dir (worktree lives under repoRoot; report dirs can
     // be the repo root in scratch pipelines). Move entries one by one.
     for (const entry of fsSync.readdirSync(dir)) {
-      if (entry === ".pulse-publish-worktree" || entry === ".git" || entry === ".pulse-publish") continue;
+      if (entry === ".pulse-publish-worktree" || entry === ".git" || entry === ".pulse-publish" || entry === path.basename(worktree)) continue;
       fsSync.cpSync(path.join(dir, entry), path.join(worktree, entry), { recursive: true });
     }
     sh("git", ["-C", worktree, "add", "-A"]);
-    sh("git", ["-C", worktree, "commit", "-m", message, "--no-verify"]);
+    // --allow-empty: republishing identical content must still update the
+    // remote timestamp, not die with "nothing to commit" (rc 1)
+    sh("git", ["-C", worktree, "commit", "-m", message, "--no-verify", "--allow-empty"]);
     if (has("--dry-run")) {
       console.log(chalk.yellow("pulse-publish: --dry-run — worktree contents verified, skipping push"));
       console.log(chalk.blue(JSON.stringify({ branch, files: fsSync.readdirSync(worktree).filter((f) => f !== ".git") })));
-      process.exit(0);
+      // plain return (NOT process.exit): finally must still run so the
+      // per-invocation worktree is removed even on dry-run
+      return;
     }
     sh("git", ["-C", worktree, "push", remote, branch, "--force"]);
     console.log(chalk.green(`pulse-publish: pushed ${dir} → ${remote}/${branch}`));

@@ -1,7 +1,7 @@
 {
   "name": "@arghajit/playwright-pulse-report",
   "author": "Arghajit Singha",
-  "version": "0.3.6",
+  "version": "0.3.7",
   "description": "A Playwright reporter and dashboard for visualizing test results.",
   "homepage": "https://arghajit47.github.io/playwright-pulse/",
   "repository": {
@@ -44,6 +44,8 @@
     "dist",
     "screenshots",
     "scripts",
+    "CHANGELOG.md",
+    "README.md",
     "!scripts/mcp-smoke-test.mjs"
   ],
   "license": "MIT",
