@@ -2078,8 +2078,10 @@ const METHOD_TABLE = {
       const { report } = await readReport();
       for (const t of (report?.results || []).slice(0, 20)) {
         if (t.tracePath) {
+          // IDs embed the project name verbatim; encode so the reader's
+          // decodeURIComponent recovers it (a literal % in an id would 500).
           resources.push({
-            uri: `pulse://trace/${t.id}`,
+            uri: `pulse://trace/${encodeURIComponent(t.id)}`,
             name: `Trace: ${t.name}`.slice(0, 80),
             description: "Bounded trace timeline for this test.",
             mimeType: "application/json",
@@ -2375,7 +2377,21 @@ async function startHttpServer(port) {
         }
       }
       lastSnapshot = snapshot;
-    } catch { /* dir absent yet */ }
+    } catch (e) {
+      // Absent dir at startup: record an EMPTY snapshot so the first archive
+      // created later is seen as a change and notified (2364) — while a dir
+      // that already has archives still suppresses the first tick.
+      if (e?.code === "ENOENT") {
+        if (lastSnapshot && lastSnapshot.size > 0) {
+          for (const res of sseClients) {
+            try {
+              res.write(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", method: "notifications/resources/updated", params: { uri: "pulse://runs/latest" } })}\n\n`);
+            } catch { /* client vanished */ }
+          }
+        }
+        lastSnapshot = new Map();
+      }
+    }
   }, 2000);
   watcher.unref();
 
@@ -2426,7 +2442,15 @@ function ownerPatternMatches(pattern, filePath) {
     const rx = new RegExp(
       "^" + p.split("*").map((x) => x.replace(/[.+^${}()|[\]\\]/g, "\\$&")).join(".*") + "$"
     );
-    return rooted ? rx.test(filePath) : rx.test(filePath) || filePath.includes("/" + p.split("*")[0]);
+    if (rooted) return rx.test(filePath);
+    // Unrooted: the FULL glob must match at a permitted boundary — either the
+    // whole path or a "/"-delimited segment run inside it. The old fallback
+    // only checked the prefix before "*", so "*.spec.js" false-matched
+    // "tests/login.spec.ts" via an empty prefix (2429-era re-review).
+    if (rx.test(filePath)) return true;
+    const seg = filePath.indexOf("/" + p.split("*")[0]);
+    if (seg < 0) return false;
+    return rx.test(filePath.slice(seg + 1));
   }
   if (pat.endsWith("/")) {
     return rooted

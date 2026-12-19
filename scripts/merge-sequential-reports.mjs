@@ -102,27 +102,21 @@ export async function mergeSequentialReportsIfNeeded(customOutputDir, forceMerge
 
   // Legacy single-run files recorded basename-only spec paths (e.g. "x.spec.ts")
   // while newer runs store the full repo-relative path ("tests/x.spec.ts").
-  // When every basename in the merged set maps back to exactly one full path,
-  // normalize them — otherwise one spec splits into two chart totals (2439).
-  const byPath = new Map();
-  for (const r of allResultsFromAllFiles) {
-    const f = r.spec_file;
-    if (!f) continue;
-    byPath.set(f, (byPath.get(f) || 0) + 1);
-  }
+  // When a legacy basename maps to exactly ONE qualified path in the set,
+  // normalize it to that path — otherwise one spec splits into two chart
+  // totals (2439). Candidates are qualified paths ONLY: basename-only keys
+  // can never be the upgrade target (a bare "x.spec.ts" duplicate must stay).
+  const qualified = [...new Set(allResultsFromAllFiles.map((r) => r.spec_file).filter((f) => f && f.includes("/")))];
   const basenameCounts = new Map();
-  for (const p of byPath.keys()) {
-    if (p.includes("/")) {
-      const b = path.basename(p);
-      basenameCounts.set(b, (basenameCounts.get(b) || 0) + 1);
-    }
+  for (const p of qualified) {
+    const b = path.basename(p);
+    basenameCounts.set(b, (basenameCounts.get(b) || 0) + 1);
   }
-  const unambiguous = (b) => (basenameCounts.get(b) || 0) === 1;
   for (const r of allResultsFromAllFiles) {
     const f = r.spec_file;
     if (!f || f.includes("/")) continue;
-    const hits = [...byPath.keys()].filter((p) => path.basename(p) === f);
-    if (hits.length === 1 && unambiguous(f)) r.spec_file = hits[0];
+    const hits = qualified.filter((p) => path.basename(p) === f);
+    if (hits.length === 1) r.spec_file = hits[0];
   }
 
   // The results from individual run JSONs are already finalized and deduplicated by their own run's reporter.

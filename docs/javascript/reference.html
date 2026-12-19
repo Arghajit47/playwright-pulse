@@ -118,8 +118,9 @@
             <strong>Fixes:</strong> gate rejects unknown args (exit 2) and safely casts
             bad policy/flag operands (config errors, not tracebacks); explicit
             <code>--drift-pct 0</code> kept; notify splits HTTP-status vs transport errors
-            with clean diagnostics, accepts <code>--pulse-output-dir</code> from ini files,
-            fails fast when curl is missing; trends CSV cells starting
+            with clean diagnostics, and selects the report directory from
+            <code>--outputDir</code>, <code>PULSE_REPORT_DIR</code> or the
+            Playwright config, and fails fast when curl is missing; trends CSV cells starting
             <code>=+-@</code> are neutralized (OWASP formula injection); spec file paths
             are repo-relative in annotations and CODEOWNERS routing.
           </li>
@@ -129,7 +130,7 @@
             <code>pulse_predict</code> shipped on this branch (registry 0.3.6 predates it).
           </li>
         </ul>
-      </section>
+
       <h2>Version 0.3.6</h2>
         <ul>
           <li>

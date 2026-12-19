@@ -451,11 +451,6 @@ async function main() {
     }
   }
 
-  function attemptsBeforeFirst(t) {
-  // retryHistory excludes the deciding attempt → attempts = len + 1.
-  return Array.isArray(t.retryHistory) ? t.retryHistory.length + 1 : 1;
-}
-
 // ---- CI cost from retries (advisory, never blocks) ----
   if (CI_COST_KNOWN) {
     let wastedMs = 0;
@@ -470,16 +465,13 @@ async function main() {
         continue;
       }
       if (Array.isArray(t.retryHistory)) {
-        // retryHistory EXCLUDES the deciding attempt (reporter stores only the
-        // retries after the first). For a flaky (recovered) test every entry is
-        // waste; for a permanently failed test the deciding failure is the
-        // LAST entry — the re-runs before it burned the most.
-        const isFlaky = (t.final_status || t.status) === "flaky";
-        const wasteAttempts = isFlaky ? t.retryHistory : t.retryHistory.slice(0, -1);
-        // Permanently failed with a single retryHistory entry → that entry IS
-        // the deciding attempt of a 2-attempt run; waste = 0 (nothing burned).
-        const bounded = isFlaky ? wasteAttempts : (attemptsBeforeFirst(t) > 1 ? wasteAttempts : []);
-        const w = bounded.reduce((acc, r) => acc + (r.duration || 0), 0);
+        // Waste model (matches pulse_get_performance): the report row IS the
+        // initial attempt; retryHistory holds the re-attempts and the LAST
+        // retryHistory entry produces the final status. So waste = row +
+        // every retry except the last — for recovered AND permanently
+        // failed tests alike (CodeRabbit 478).
+        const wasteAttempts = [t, ...t.retryHistory.slice(0, -1)];
+        const w = wasteAttempts.reduce((acc, r) => acc + (r.duration || 0), 0);
         if (w > 0) {
           wastedMs += w;
           wastedTests++;

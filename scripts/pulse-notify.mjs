@@ -162,9 +162,20 @@ function providerApi(provider) {
   }
   if (provider === "gitlab") {
     const base = process.env.GITLAB_API_URL || "https://gitlab.com/api/v4";
+    // PRIVATE-TOKEN travels in a header — never let an explicit override send
+    // credentials over cleartext; don't rely on a later redirect (CWE-319).
+    if (new URL(base).protocol !== "https:") {
+      console.error(chalk.red(`pulse-notify: GITLAB_API_URL must be https (got ${base}) — tokens would transit in plaintext`));
+      process.exit(2);
+    }
     return `${base}/projects/${encodeURIComponent(providerRepoSlug(provider))}`;
   }
   const base = process.env.BITBUCKET_API_URL || "https://api.bitbucket.org/2.0";
+  // Same cleartext guard for Basic auth.
+  if (new URL(base).protocol !== "https:") {
+    console.error(chalk.red(`pulse-notify: BITBUCKET_API_URL must be https (got ${base}) — credentials would transit in plaintext`));
+    process.exit(2);
+  }
   return `${base}/repositories/${providerRepoSlug(provider)}`;
 }
 
@@ -248,7 +259,10 @@ async function doQuarantine(dir) {
     }
     return n;
   })();
-  const q = await quarantineReadiness(dir, { minRuns });
+  // The readiness window must cover the accepted threshold — an 11-run
+  // streak can't be detected in a default 10-run window (CodeRabbit 251).
+  // The export reads loadHistoryRuns(dir, window), so widen it.
+  const q = await quarantineReadiness(dir, { minRuns, window: Math.max(minRuns, 10) });
   if (q.count === 0) {
     console.log(chalk.green("pulse-notify: no quarantine candidates — no test crossed the consecutive-bad threshold"));
     return 0;
@@ -259,7 +273,7 @@ async function doQuarantine(dir) {
     `${q.count} test(s) misbehaved in ${q.minRuns}+ consecutive runs (window: ${q.windowRuns}). Flake is not a one-off — quarantine while triaging:`,
     "",
     "```js",
-    "// playwright.config.ts (or a fixtures file):",
+    "// 1) In a data module (e.g. pulse-quarantine.json or pulseQuarantine.js):",
     "import { test } from \"@playwright/test\";",
     "",
     "export const isQuarantined = new Set([",
@@ -267,6 +281,10 @@ async function doQuarantine(dir) {
     // the hook below matches on the SAME projection.
     ...q.candidates.map((c) => `  ${JSON.stringify(c.identity)}, // ${c.consecutiveBadRuns} consecutive bad runs; last passed: ${c.lastPassed ?? "never in window"}`),
     "]);",
+    "",
+    "// 2) In a test-loaded fixture module or your test files — NOT in",
+    "// playwright.config.ts (Playwright forbids test.beforeEach at config load):",
+    "import { isQuarantined } from \"./pulseQuarantine\";",
     "",
     "test.beforeEach(({ }, testInfo) => {",
     '  const id = testInfo.titlePath.join(" > ");',
