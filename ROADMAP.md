@@ -36,7 +36,6 @@ branch). Commit refs added per wave; ticks only after live verification.
 
 ## Infra/ops
 
-- [x] **Report hosting** — `pulse-publish --branch gh-pages` (orphan worktree pusher, orphan-reuse idempotency, nothing-to-commit tolerance, `--dry-run`) / `--s3-bucket` (awscli sync, operand + missing-cli error paths). Real push verified vs local bare remote. (10a459a)
 - [x] **Windows CI lane** — windows-smoke GH workflow: pwsh compileall + fixture-driven gate/notify/trends-export(png)/mcp-stdio (86add39; green run pending on GH).
 
 ## Port-parity notes

@@ -56,7 +56,6 @@ generate-email-report    = "pytest_pulse.cli:generate_email_report_cli"
 generate-trend           = "pytest_pulse.cli:generate_trend_cli"
 pulse-mcp                = "pytest_pulse.mcp_server:main"
 pulse-gate               = "pytest_pulse.pulse_gate:main"
-pulse-publish            = "pytest_pulse.pulse_publish:main"
 pulse-notify             = "pytest_pulse.pulse_notify:main"
 
 [tool.setuptools.packages.find]
