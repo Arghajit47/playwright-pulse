@@ -24,12 +24,15 @@
 import * as fs from "fs/promises";
 import * as path from "path";
 import * as readline from "readline";
+import http from "http";
+import crypto from "crypto";
 import * as zlib from "zlib";
+import { AsyncLocalStorage } from "async_hooks";
 import { pathToFileURL } from "url";
 import { getReporterConfig } from "./config-reader.mjs";
 
 const SERVER_NAME = "playwright-pulse-mcp";
-const SERVER_VERSION = "0.3.6";
+const SERVER_VERSION = "0.3.7";
 const DEFAULT_PROTOCOL_VERSION = "2025-06-18";
 const HISTORY_SUBDIR = "history";
 const HISTORY_FILE_PREFIX = "trend-";
@@ -65,8 +68,11 @@ function parseOutputDirArg() {
 }
 
 /** Programmatic override for CLI consumers of this module (briefTextForCli). */
+let resolvePromise = null; // hoisted: reportDirSetTo resets the resolution cache
 function reportDirSetTo(dir) {
   reportDir = path.resolve(dir);
+  resolvePromise = null;
+  cache = { key: "", data: null };
 }
 
 /** Printed MCP config: pass BOTH dir and report filename so a client
@@ -89,19 +95,25 @@ function printedMcpConfig(dir) {
   };
 }
 
+/** Scoped override for programmatic callers (quarantineReadiness): when set,
+ *  resolveReportDir honors IT over the ambient arg/env/config chain. */
+let dirScopeOverride = null;
+
 async function resolveReportDir() {
   // Dir and filename resolve as ONE awaited unit: callers never observe a
   // half-warmed state (dir set, filename still default) that could read the
   // wrong report file.
+  if (dirScopeOverride) return path.resolve(dirScopeOverride);
   if (resolvePromise) return resolvePromise;
   resolvePromise = (async () => {
-    const fromArg = parseOutputDirArg();
-    const fromEnv = process.env.PULSE_REPORT_DIR;
-    if (fromArg || fromEnv) {
+    const fromArg = dirScopeOverride ? null : parseOutputDirArg();
+    const fromEnv = dirScopeOverride ? null : process.env.PULSE_REPORT_DIR;
+    const scopeDir = dirScopeOverride;
+    if (fromArg || fromEnv || scopeDir) {
       // Explicit dir from CLI flag or env: keep the configured report filename
       // (when the config reader knows it) so an explicit --outputDir does not
       // lose a custom outputFile from playwright.config.* .
-      reportDir = path.resolve(fromArg || fromEnv);
+      reportDir = path.resolve(scopeDir || fromArg || fromEnv);
       await resolveReportFile();
     } else {
       const config = await getReporterConfig(null);
@@ -113,9 +125,18 @@ async function resolveReportDir() {
   return resolvePromise;
 }
 
-let resolvePromise = null;
+/** Configured report FILENAME (playwright.config outputFile aware) without
+ *  touching the server's dir state — the CLI emitters read standalone. */
+export async function resolveReportFilename() {
+  try {
+    const config = await getReporterConfig(null);
+    return config?.outputFile || "playwright-pulse-report.json";
+  } catch {
+    return "playwright-pulse-report.json";
+  }
+}
 
-async function resolveReportFile() {
+export async function resolveReportFile() {
   try {
     const config = await getReporterConfig(null);
     if (config?.outputFile) reportFile = config.outputFile;
@@ -991,10 +1012,69 @@ async function toolGetTrends(args) {
     netStatusChange: (last?.failed ?? 0) - (first?.failed ?? 0), // negative = improved
   } : null;
 
+  // Anomaly: z-score of the latest run's failure share (failed+flaky)/total
+  // vs the window (n-1 prior runs). |z| >= 2 flags, >= 3 warns loudly. No deps.
+  let anomaly = null;
+  if (perRun.length >= 5 && totalOutcomeObs > 0) {
+    const shares = perRun.slice(0, -1)
+      .map((r) => (r.totalTests ? (r.failed + r.flaky) / r.totalTests : null))
+      .filter((v) => v != null);
+    const cur = perRun[perRun.length - 1];
+    const curShare = cur.totalTests ? (cur.failed + cur.flaky) / cur.totalTests : null;
+    if (shares.length >= 4 && curShare != null) {
+      const mean = shares.reduce((a, v) => a + v, 0) / shares.length;
+      const sd = Math.sqrt(shares.reduce((a, v) => a + (v - mean) ** 2, 0) / shares.length);
+      if (sd > 1e-9) {
+        const z = (curShare - mean) / sd;
+        if (Math.abs(z) >= 2) {
+          anomaly = {
+            zScore: Math.round(z * 100) / 100,
+            currentFailureShare: Math.round(curShare * 1000) / 10 + "%",
+            windowMean: Math.round(mean * 1000) / 10 + "%",
+            severity: Math.abs(z) >= 3 ? "alert" : "watch",
+            message:
+              z > 0
+                ? `Latest run's failure share is ${Math.round(Math.abs(z) * 100) / 100}σ ABOVE the ${shares.length}-run window — investigate before it normalizes.`
+                : `Latest run's failure share is ${Math.round(Math.abs(z) * 100) / 100}σ BELOW the window — verify the fix, don't celebrate noise.`,
+          };
+        }
+      }
+    }
+  }
+
+  // Group-by: slice current-run identities by playwright project (suiteName)
+  // or browser tag. Reads the live report rows, not archives.
+  let groups = null;
+  if (args?.groupBy === "project" || args?.groupBy === "browser") {
+    const m = new Map();
+    for (const t of report?.results || []) {
+      const key = args.groupBy === "browser"
+        ? (String(t.browser || "unknown").split(/\s+/)[0] || "unknown")
+        : (t.suiteName || "default");
+      if (!m.has(key)) m.set(key, { total: 0, passed: 0, failed: 0, flaky: 0, skipped: 0 });
+      const g = m.get(key);
+      g.total++;
+      const st = effectiveStatus(t);
+      if (st === "failed") g.failed++;
+      else if (st === "flaky") g.flaky++;
+      else if (st === "skipped") g.skipped++;
+      else g.passed++;
+    }
+    groups = [...m.entries()]
+      .map(([name, g]) => ({
+        group: name,
+        ...g,
+        passRatePercent: g.total ? Math.round(((g.passed + g.flaky) / g.total) * 1000) / 10 : null,
+      }))
+      .sort((a, b) => b.failed - a.failed || b.flaky - a.flaky);
+  }
+
   return {
     historyRuns: perRun.length,
     runs: runSummaries,
     stabilityScore,
+    anomaly,
+    groups,
     flakyTests: flakyTests.slice(0, 20),
     failureLedger: ledger,
     newlyBrokenInLatestRun: newlyBroken.slice(0, 20),
@@ -1007,6 +1087,74 @@ async function toolGetTrends(args) {
 // ============================================================
 // Phase 2 tools: deep-dive, comparison, performance, brief
 // ============================================================
+
+// Naive gate-breach extrapolation over the archived window: fit pass-rate
+// trend with a simple least-squares line, project forward, and report how
+// many runs until a policy floor is hit. Pure math on existing archives —
+// no ML, no new data, and only a degrading/improving/flat verdict (never
+// invents a crash from flat data).
+async function toolPredict(args) {
+  const { dir } = await readReport();
+  const runs = Math.min(Math.max(parseInt(args?.runs, 10) || 10, 3), 15);
+  const floorRaw = Number(args?.passRateFloor);
+  const floor = Number.isFinite(floorRaw) && floorRaw > 0 && floorRaw < 100 ? floorRaw : null;
+
+  const history = (await loadHistoryRuns(dir, runs)).map((r) => ({
+    total: r.totalTests,
+    passed: (r.passed || 0) + (r.flaky || 0), // flaky eventually passes — count toward rate
+    ts: r.timestamp,
+  }));
+  if (history.length < 3) {
+    return {
+      error: "Need at least 3 archived runs to extrapolate.",
+      historyRuns: history.length,
+      hint: "Run generate-trend after a few more runs, then retry.",
+    };
+  }
+  const pts = history
+    .map((r, i) => ({ x: i, y: r.total ? (r.passed / r.total) * 100 : null }))
+    .filter((p) => p.y != null);
+  if (pts.length < 3) {
+    return { error: "Archives contain incomplete data — cannot extrapolate." };
+  }
+  const n = pts.length;
+  const mx = pts.reduce((a, p) => a + p.x, 0) / n;
+  const my = pts.reduce((a, p) => a + p.y, 0) / n;
+  let num = 0, den = 0;
+  for (const p of pts) { num += (p.x - mx) * (p.y - my); den += (p.x - mx) ** 2; }
+  const slope = den ? num / den : 0; // percent points per run
+  const current = pts[n - 1].y;
+  let breach = null;
+  if (slope < -1e-6 && floor != null && floor < current) {
+    const runsTo = Math.ceil((current - floor) / -slope);
+    if (Number.isFinite(runsTo) && runsTo > 0 && runsTo <= 30) {
+      breach = { floor, runsToFloor: runsTo };
+    }
+  }
+  return {
+    historyRuns: n,
+    windowTimestamps: history.map((h) => h.ts),
+    currentPassRatePercent: Math.round(current * 10) / 10,
+    passRateTrend: {
+      slopePerRun: Math.round(slope * 1000) / 1000,
+      direction: slope > 1e-6 ? "improving" : slope < -1e-6 ? "degrading" : "flat",
+    },
+    breach,
+    verdict: breach
+      ? breach.runsToFloor <= 3
+        ? `Pass rate degrading at ${Math.round(Math.abs(slope) * 100) / 100} pts/run — floor ${breach.floor}% breached in ~${breach.runsToFloor} run(s) at current pace.`
+        : `Pass rate degrading at ${Math.round(Math.abs(slope) * 100) / 100} pts/run — projecting floor ${breach.floor}% in ~${breach.runsToFloor} run(s); far outside this ${n}-run window.`
+      : slope > 1e-6
+        ? "Pass rate improving — no projected breach."
+        : slope < -1e-6
+          ? floor != null
+            ? `Pass rate degrading at ${Math.round(Math.abs(slope) * 100) / 100} pts/run — floor ${floor}% already reached or floor \u2265 current rate; no future projection.`
+            : `Pass rate degrading at ${Math.round(Math.abs(slope) * 100) / 100} pts/run — no passRateFloor given, so no breach projection.`
+          : "Pass rate flat across this window — no extrapolation signal.",
+    method: "least-squares linear fit on pass rate; naive extrapolation, not a guarantee",
+    hint: "Pair with pulse_get_trends for the underlying data.",
+  };
+}
 
 async function toolInspectTrace(args) {
   const { dir, report } = await readReport();
@@ -1050,7 +1198,8 @@ async function toolInspectTrace(args) {
   if (!events) {
     return { error: `Trace file not found on disk at ${request.path}.` };
   }
-  const summary = summarizeTrace(events);
+  const traceDepth = Math.min(Math.max(parseInt(args?.traceDepth, 10) || 30, 1), 200);
+  const summary = summarizeTrace(events, traceDepth);
   return {
     test: { id: test.id, name: test.name, status: effectiveStatus(test) },
     tracePath: request.path,
@@ -1315,6 +1464,8 @@ async function toolGetPerformance(args) {
 }
 
 async function toolGetBrief(args) {
+  const fmt = args?.format === "md" || args?.format === "markdown" || args?.format == null
+    ? "markdown" : args?.format;
   // One snapshot for the whole brief: pass the report loaded here into the
   // group/comparison helpers so the headline and the sections always describe
   // the same generation of the report file (standalone tool calls still reload).
@@ -1343,6 +1494,25 @@ async function toolGetBrief(args) {
     }
     lines.push("");
   }
+  // Owner routing: CODEOWNERS last-match-wins on the spec file. Failed tests
+  // grouped per owner so PR comments/step summaries can @-mention directly.
+  const failedRows = report.results.filter((t) => effectiveStatus(t) === "failed");
+  if (failedRows.length) {
+    const byOwner = new Map();
+    for (const t of failedRows) {
+      const owners = await resolveOwners(dir, t);
+      const key = owners ? owners.join(" ") : "(unowned)";
+      if (!byOwner.has(key)) byOwner.set(key, []);
+      byOwner.get(key).push(t.name || t.id);
+    }
+    if (byOwner.size) {
+      lines.push(`## Failure owners`);
+      for (const [owner, tests] of byOwner) {
+        lines.push(`- ${owner}: ${tests.length} broken — ${tests.slice(0, 3).join(", ")}${tests.length > 3 ? ", …" : ""}`);
+      }
+      lines.push("");
+    }
+  }
   // What-changed runs even on a green run — a recovery (baseline failed,
   // current passes) is exactly what a green-run brief should celebrate.
   const cmp = await toolCompareRuns({ _report: report, _dir: dir, args: {} });
@@ -1364,11 +1534,44 @@ async function toolGetBrief(args) {
     ? `1. Triage the top failure group above (pulse_get_test on any listed id for full detail)\n2. Use pulse_diagnose on the largest group's first test for retry/history/trace evidence\n3. Re-run with \`npx playwright test <file> --grep "<name>"\` to reproduce locally`
     : `1. All green — consider archiving this run (generate-trend) and keeping an eye on durationTrendWatch via pulse_get_performance`);
 
+  const markdown = lines.join("\n");
+  if (fmt !== "markdown") {
+    return {
+      format: fmt,
+      text: renderBrief(markdown, fmt),
+      hint: "Rendered from the same markdown brief — one formatter, three skins.",
+    };
+  }
   return {
     format: "markdown",
-    text: lines.join("\n"),
+    text: markdown,
     hint: "Ready to paste into Slack/email. Data is compacted for human reading; use the raw tools for deeper detail.",
   };
+}
+
+function renderBrief(md, format) {
+  if (format === "md" || !format || format === "markdown") return md;
+  if (format === "slack") {
+    // mrkdwn: headings → bold lines, backtick code is native, keep lists.
+    return md
+      .replace(/^# (.+)$/gm, "*$1*")
+      .replace(/^## (.+)$/gm, "*$1*");
+  }
+  if (format === "html") {
+    const esc = (t) => t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+    const body = md.split("\n").map((line) => {
+      const inline = (t) => esc(t)
+        .replace(/`([^`]+)`/g, "<code>$1</code>")
+        .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+      if (line.startsWith("# ")) return `<h1>${inline(line.slice(2))}</h1>`;
+      if (line.startsWith("## ")) return `<h2>${inline(line.slice(3))}</h2>`;
+      if (/^- /m.test(line)) return `<li>${inline(line.slice(2))}</li>`;
+      if (!line.trim()) return "";
+      return `<p>${inline(line)}</p>`;
+    }).join("\n");
+    return `<!doctype html>\n<html><body>\n${body}\n</body></html>`;
+  }
+  throw new Error(`Unknown brief format "${format}" (md|html|slack)`);
 }
 
 // ============================================================
@@ -1393,6 +1596,71 @@ export async function buildBriefMarkdown(dirOverride) {
 export async function briefTextForCli(dirOverride) {
   const brief = await buildBriefMarkdown(dirOverride);
   return brief.text;
+}
+
+/**
+ * Quarantine readiness: for every test identity, compute the CURRENT trailing
+ * streak of bad outcomes (failed|flaky) across the archived window. A streak
+ * >= minRuns is a quarantine candidate — the flake is not a one-off.
+ * Uses loadHistoryRuns (same merged-execution logic the trends tool trusts).
+ */
+export async function quarantineReadiness(dirOverride, { minRuns = 2, window = 10 } = {}) {
+  // readReport() resolves and CAPTURES the process-configured dir as a side
+  // effect. Apply the explicit override FIRST so loadHistoryRuns reads the
+  // override directory, not the ambient one.
+  // An explicit dirOverride wins over the ambient env/config resolution —
+  // resolveReportDir would otherwise re-assign from PULSE_REPORT_DIR. Save the
+  // ambient dir, run against the override, restore afterwards.
+  // Scoped override beats the ambient env/config chain for the duration of
+  // this call (report path + history dir both resolve under it).
+  let dir, report;
+  if (dirOverride) {
+    dirScopeOverride = dirOverride;
+    try {
+      ({ dir, report } = await readReport());
+    } finally {
+      dirScopeOverride = null;
+      resolvePromise = null;
+      cache = { key: "", data: null };
+    }
+  } else {
+    ({ dir, report } = await readReport());
+  }
+  const perRun = await loadHistoryRuns(dir, window);
+  // oldest → newest; trailing streak per identity:
+  const streak = new Map(); // identity -> { badStreak, lastGood: ts|null, sampleName }
+  for (const r of perRun) {
+    for (const [key, raw] of r.statusByName) {
+      // Quarantine-specific classification: a recovered flake (outcome flaky,
+      // final_status passed) is NOT a green run — it burned an attempt. Check
+      // the flaky outcome before the last-run-wins final status. A skipped
+      const isFlakyAttempt = raw?.outcome === "flaky" || raw?.status === "flaky";
+      const status = isFlakyAttempt ? "flaky" : effectiveStatus(raw);
+      const rec = streak.get(key) || { badStreak: 0, lastGood: null, sampleName: key.split(/\s+\[/)[0] };
+      if (status === "failed" || status === "flaky") rec.badStreak++;
+      else if (status === "passed") { rec.badStreak = 0; rec.lastGood = r.timestamp; }
+      else if (status === "skipped") rec.badStreak = 0; // skipped = streak break
+      streak.set(key, rec);
+    }
+  }
+  const candidates = [...streak.entries()]
+    .filter(([, rec]) => rec.badStreak >= minRuns)
+    .map(([key, rec]) => ({
+      identity: key,
+      name: rec.sampleName,
+      consecutiveBadRuns: rec.badStreak,
+      lastPassed: rec.lastGood,
+    }))
+    .sort((a, b) => b.consecutiveBadRuns - a.consecutiveBadRuns);
+  return {
+    windowRuns: perRun.length,
+    minRuns,
+    candidates,
+    count: candidates.length,
+    hint: candidates.length
+      ? `These test(s) misbehaved in ${minRuns}+ consecutive archived runs — candidates for test.fixme quarantine while triaging.`
+      : "No identity crossed the quarantine threshold in this window.",
+  };
 }
 
 // ============================================================
@@ -1480,26 +1748,42 @@ const TOOLS = [
   {
     name: "pulse_get_trends",
     description:
-      "Analyze historical runs (from the report's history/ directory): pass-rate trend over the last N runs, consistently flaky tests, and tests newly broken in the latest run vs the previous one.",
+      "Analyze historical runs (from the report's history/ directory): pass-rate trend over the last N runs, consistently flaky tests, tests newly broken in the latest run vs the previous one, plus failure-share anomaly detection (z-score) and optional group-by (project/browser) slicing of the current run.",
     inputSchema: {
       type: "object",
       properties: {
         runs: { type: "number", description: "How many recent runs to analyze (default 10, cap 15)" },
+        groupBy: { type: "string", enum: ["project", "browser"], description: "Slice the current run by playwright project (suiteName) or browser" },
       },
       additionalProperties: false,
     },
     handler: toolGetTrends,
   },
   {
+    name: "pulse_predict",
+    description:
+      "Extrapolate the pass-rate trend across the archived history window (least-squares fit) and report whether/when a pass-rate floor would be breached at the current pace. Verdicts: improving / degrading / flat; flat data yields no projection. Naive math on existing archives — no ML.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        runs: { type: "number", description: "History window length (default 10, 3–15)" },
+        passRateFloor: { type: "number", description: "Policy floor in % (e.g. 90). Omit for direction-only verdict." },
+      },
+      additionalProperties: false,
+    },
+    handler: toolPredict,
+  },
+  {
     name: "pulse_inspect_trace",
     description:
-      "Open the Playwright trace.zip for a test and extract a bounded action timeline from INSIDE the trace — up to the first 30 accepted actions (selector, duration, source line) plus up to 5 failing actions with truncated errors. attempt='final' (default, the outcome-determining attempt) or 'retry-N'; unavailable attempts return an error listing what exists. No other reporter reads inside traces for agents.",
+      "Open the Playwright trace.zip for a test and extract a bounded action timeline from INSIDE the trace — up to the first N accepted actions (selector, duration, source line; traceDepth, default 30, cap 200) plus up to 5 failing actions with truncated errors. attempt='final' (default, the outcome-determining attempt) or 'retry-N'; unavailable attempts return an error listing what exists. No other reporter reads inside traces for agents.",
     inputSchema: {
       type: "object",
       properties: {
         testId: { type: "string", description: "Test id from pulse_list_tests" },
         testName: { type: "string", description: "Exact or unique-substring test name" },
         attempt: { type: "string", description: "Which recorded attempt to inspect: 'final' (default) or 'retry-1', 'retry-2', … as listed in attemptsAvailable" },
+        traceDepth: { type: "number", description: "Max timeline actions returned (default 30, cap 200)" },
       },
       additionalProperties: false,
     },
@@ -1548,8 +1832,14 @@ const TOOLS = [
   {
     name: "pulse_get_brief",
     description:
-      "A ready-to-paste markdown standup brief of the whole run: headline numbers, failure groups with root-cause signatures, what changed vs the last run, and suggested next steps. For humans (Slack/email), not for further analysis.",
-    inputSchema: { type: "object", properties: {}, additionalProperties: false },
+      "A ready-to-paste standup brief of the whole run: headline numbers, failure groups with root-cause signatures, what changed vs the last run, failure owners (CODEOWNERS), and suggested next steps. For humans (Slack/email), not for further analysis. format: markdown (default) | slack (mrkdwn) | html.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        format: { type: "string", enum: ["md", "markdown", "slack", "html"], description: "Rendering skin (default markdown)" },
+      },
+      additionalProperties: false,
+    },
     handler: toolGetBrief,
   },
 ];
@@ -1558,18 +1848,68 @@ const TOOLS = [
 // MCP JSON-RPC protocol (stdio, newline-delimited)
 // ============================================================
 
+// Request-scoped response writers (HTTP): AsyncLocalStorage keeps each
+// concurrent request's sink separate — the module-level stdio writers stay
+// the default; per-request sinks are bound via requestScope (CR 1845, no
+// global captureWriters race).
+const requestScope = new AsyncLocalStorage();
+
 function jsonResponse(id, result) {
+  (requestScope.getStore()?.json ?? jsonResponseStdio)(id, result);
+}
+
+function jsonResponseStdio(id, result) {
   process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, result })}\n`);
 }
 
 function errorResponse(id, code, message) {
+  (requestScope.getStore()?.err ?? errorResponseStdio)(id, code, message);
+}
+
+function errorResponseStdio(id, code, message) {
   process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", id, error: { code, message } })}\n`);
+}
+
+// Streamable-HTTP: replies captured per-request instead of written to stdout.
+/** Run `fn` inside an ALS context whose jsonResponse/errorResponse target the
+ *  per-request sink. Reentrancy-safe: nested scopes shadow their parents. */
+function withRequestSink(sink, fn) {
+  const outer = requestScope.getStore();
+  const ctx = {
+    json: (id, result) => sink.push({ jsonrpc: "2.0", id, result }),
+    err: (id, code, message) => sink.push({ jsonrpc: "2.0", id, error: { code, message } }),
+  };
+  return requestScope.run(
+    outer ? { ...outer, ...ctx } : ctx,
+    fn
+  );
+}
+
+function captureWriters(sink) {
+  const outer = requestScope.getStore();
+  const restore = () => null;
+  void outer; void sink; void restore;
+  throw new Error("captureWriters removed: use withRequestSink");
 }
 
 function textResult(id, obj, isError = false) {
   const payload = { content: [{ type: "text", text: JSON.stringify(obj) }] };
   if (isError) payload.isError = true;
   jsonResponse(id, payload);
+}
+
+function jsonResource(id, uri, obj) {
+  jsonResponse(id, {
+    contents: [
+      { uri, mimeType: "application/json", text: JSON.stringify(obj, null, 2) },
+    ],
+  });
+}
+
+function textResource(id, uri, text) {
+  jsonResponse(id, {
+    contents: [{ uri, mimeType: "text/plain", text }],
+  });
 }
 
 function imageResult(id, textObj, imageBlock, isError = false) {
@@ -1705,7 +2045,98 @@ const METHOD_TABLE = {
     });
   },
   async "resources/list"(id) {
-    jsonResponse(id, { resources: [] });
+    // Read-only resource surface over the same data the tools serve — agents
+    // that prefer pull-style context can subscribe/refresh via resources.
+    const resources = [
+      {
+        uri: "pulse://summary/latest",
+        name: "Latest run summary",
+        description: "Totals, pass rate, duration, flake for the newest Pulse run.",
+        mimeType: "application/json",
+      },
+      {
+        uri: "pulse://runs/latest",
+        name: "Newest archived run",
+        description: "The newest trend archive's run record — what a runs/latest subscription points at.",
+        mimeType: "application/json",
+      },
+      {
+        uri: "pulse://trends/recent",
+        name: "Recent runs trend (last 10)",
+        description: "Per-run pass rates, stability score, flaky identities — the pulse_get_trends view.",
+        mimeType: "application/json",
+      },
+      {
+        uri: "pulse://report/current",
+        name: "Current Pulse report (raw)",
+        description: "The full playwright-pulse-report.json as-is.",
+        mimeType: "application/json",
+      },
+    ];
+    // trace resources are per-test templates; list the ones this report has.
+    try {
+      const { report } = await readReport();
+      for (const t of (report?.results || []).slice(0, 20)) {
+        if (t.tracePath) {
+          // IDs embed the project name verbatim; encode so the reader's
+          // decodeURIComponent recovers it (a literal % in an id would 500).
+          resources.push({
+            uri: `pulse://trace/${encodeURIComponent(t.id)}`,
+            name: `Trace: ${t.name}`.slice(0, 80),
+            description: "Bounded trace timeline for this test.",
+            mimeType: "application/json",
+          });
+        }
+      }
+    } catch { /* no report — list just the three statics */ }
+    jsonResponse(id, { resources });
+  },
+  async "resources/read"(id, params) {
+    const uri = params?.uri;
+    try {
+      if (uri === "pulse://summary/latest") {
+        const tool = TOOLS.find((t) => t.name === "pulse_get_summary");
+        const data = await tool.handler({});
+        return jsonResource(id, uri, data);
+      }
+      if (uri === "pulse://runs/latest") {
+        // The newest archive from the report dir's history (real read, no cache).
+        const { dir: latestDir } = await readReport();
+        const historyDir = process.env.PULSE_HISTORY_DIR
+          ? path.resolve(process.env.PULSE_HISTORY_DIR)
+          : path.join(latestDir, "history");
+        const files = (await fs.readdir(historyDir))
+          .filter((f) => f.startsWith("trend-") && f.endsWith(".json"))
+          .sort((a, b) => parseInt(b.slice(6), 10) - parseInt(a.slice(6), 10));
+        if (files.length === 0) {
+          return errorResponse(id, -32002, "No trend archives yet — run npx generate-trend first.");
+        }
+        const data = JSON.parse(await fs.readFile(path.join(historyDir, files[0]), "utf-8"));
+        return jsonResource(id, uri, data);
+      }
+      if (uri === "pulse://trends/recent") {
+        const tool = TOOLS.find((t) => t.name === "pulse_get_trends");
+        const data = await tool.handler({ runs: 10 });
+        return jsonResource(id, uri, data);
+      }
+      if (uri.startsWith("pulse://trace/")) {
+        const testId = decodeURIComponent(uri.slice("pulse://trace/".length));
+        const tool = TOOLS.find((t) => t.name === "pulse_inspect_trace");
+        const data = await tool.handler({ testId });
+        if (data.error) return textResource(id, uri, `Trace unavailable: ${data.error}`);
+        return jsonResource(id, uri, data);
+      }
+      if (uri === "pulse://report/current") {
+        const { dir, report } = await readReport();
+        if (!report) {
+          return textResource(id, uri, "No Pulse report found. Run generate-report first.");
+        }
+        return jsonResource(id, uri, report);
+      }
+      errorResponse(id, -32602, `Unknown resource: ${uri}. Available: pulse://summary/latest, pulse://runs/latest, pulse://trends/recent, pulse://report/current`);
+    } catch (e) {
+      errorResponse(id, -32603, `Resource read failed: ${e.message}`);
+    }
   },
   async "resources/templates/list"(id) {
     jsonResponse(id, { resourceTemplates: [] });
@@ -1778,10 +2209,347 @@ async function handleMessage(msg) {
 }
 
 // ============================================================
+// Streamable-HTTP transport (zero-dep; stdio stays the default)
+// ============================================================
+
+const HTTP_SESSIONS = new Map(); // sessionId -> { createdAt, lastSeen }
+const SESSION_TTL_MS = 30 * 60 * 1000;
+
+// Periodic sweep so abandoned-but-never-DELETEd sessions can't grow forever.
+setInterval(() => {
+  const now = Date.now();
+  for (const [k, v] of HTTP_SESSIONS) {
+    if (now - v.lastSeen > SESSION_TTL_MS) HTTP_SESSIONS.delete(k);
+  }
+}, 60 * 1000).unref();
+
+async function startHttpServer(port) {
+  const server = http.createServer((req, res) => {
+    // MCP clients may run in browsers; keep CORS permissive, verbs explicit.
+    // 1848: browser-origin validation — a browser page reaching this endpoint
+    // is the CSRF surface; native clients send no Origin and stay allowed.
+    const origin = req.headers.origin;
+    const allowedRaw = process.env.PULSE_MCP_ALLOWED_ORIGINS || "";
+    const allowed = new Set(allowedRaw.split(",").map((x) => x.trim()).filter(Boolean));
+    const isLocalhostOrigin = !!origin && /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(origin);
+    const originAllowed = !origin || isLocalhostOrigin || allowed.has(origin);
+    if (!originAllowed) {
+      res.writeHead(403).end(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32000, message: "Origin not allowed. Set PULSE_MCP_ALLOWED_ORIGINS to trust this origin." } }));
+      return;
+    }
+    const corsOrigin = origin && originAllowed && origin !== "null" ? origin : (allowedRaw || "*");
+    res.setHeader("Access-Control-Allow-Origin", corsOrigin);
+    res.setHeader("Vary", "Origin");
+    res.setHeader("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS");
+    // 1852: MCP-Protocol-Version is required on subsequent requests; preflight
+    // must allow it or browser clients with valid sessions fail CORS.
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type, Accept, Mcp-Session-Id, Mcp-Protocol-Version, Authorization");
+
+    if (req.method === "OPTIONS") {
+      res.writeHead(204).end();
+      return;
+    }
+    const sid = req.headers["mcp-session-id"];
+    if (sid && HTTP_SESSIONS.has(sid)) HTTP_SESSIONS.get(sid).lastSeen = Date.now();
+
+    if (req.method === "POST") {
+      let body = "";
+      let tooBig = false;
+      req.on("data", (c) => {
+        body += c;
+        if (body.length > 4 * 1024 * 1024) {
+          tooBig = true;
+          res.writeHead(413).end(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Request too large" } }));
+          req.destroy();
+        }
+      });
+      req.on("end", async () => {
+        if (tooBig) return;
+        res.setHeader("Content-Type", "application/json");
+        let msgs;
+        let wasBatch = false;
+        try {
+          msgs = JSON.parse(body);
+          wasBatch = Array.isArray(msgs);
+          msgs = wasBatch ? msgs : [msgs];
+        } catch {
+          res.writeHead(400).end(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }));
+          return;
+        }
+        const isInit = msgs.some((m) => m?.method === "initialize");
+        if (isInit) {
+          const id = crypto.randomUUID();
+          HTTP_SESSIONS.set(id, { createdAt: Date.now(), lastSeen: Date.now() });
+          res.setHeader("Mcp-Session-Id", id);
+        } else if (!HTTP_SESSIONS.has(sid)) {
+          // Unknown/expired session on a non-initialize call: spec-shaped reject.
+          res.writeHead(404).end(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32001, message: "Session expired or unknown. Re-initialize." } }));
+          return;
+        }
+        // Per-message sinks inside one ALS scope: concurrent requests never
+        // share writer state (1845). Notifications (no response object) yield
+        // no sink entry; a single notification gets 202 with no body (1856).
+        const sinks = msgs.map(() => []);
+        await Promise.all(msgs.map((m, i) =>
+          withRequestSink(sinks[i], () => handleMessage(m)).catch((e) => {
+            process.stderr.write(`[pulse-mcp] http handler error: ${e.stack}\n`);
+          })
+        ));
+        if (wasBatch) {
+          res.writeHead(200);
+          // Batch-in/batch-out stays FLAT: responses are order-preserved and
+          // notifications contribute nothing (per-message sinks, concatenated).
+          res.end(JSON.stringify(sinks.flat()));
+        } else {
+          const sink = sinks[0];
+          const isNotification = msgs[0]?.id === undefined || msgs[0]?.id === null;
+          const gotResponse = sink.length > 0;
+          if (!gotResponse && isNotification) {
+            res.writeHead(202).end(); // accepted, nothing to return (1856)
+          } else {
+            res.writeHead(gotResponse ? 200 : 202);
+            res.end(gotResponse ? JSON.stringify(sink[0]) : "");
+          }
+        }
+      });
+      return;
+    }
+
+    if (req.method === "GET") {
+      // SSE keep-alive stream (server → client channel; pings keep proxies open).
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream",
+        "Cache-Control": "no-cache",
+        Connection: "keep-alive",
+      });
+      res.write(": pulse-mcp stream open\n\n");
+      const ping = setInterval(() => res.write(`: ping ${Date.now()}\n\n`), 15000);
+      req.on("close", () => clearInterval(ping));
+      return;
+    }
+
+    if (req.method === "DELETE") {
+      if (sid && HTTP_SESSIONS.has(sid)) HTTP_SESSIONS.delete(sid);
+      res.writeHead(202).end();
+      return;
+    }
+
+    res.writeHead(405).end(JSON.stringify({ error: "Method not allowed" }));
+  });
+
+  // Subscriptions: SSE clients (GET /mcp) get a notification whenever a new
+  // trend archive lands. Poll mtimes cheaply; state is dir-size keyed.
+  const sseClients = new Set();
+  server.on("request", (req, res) => {
+    if (req.method === "GET" && (req.url === "/mcp" || req.url?.startsWith("/mcp?"))) sseClients.add(res);
+    res.on("close", () => sseClients.delete(res));
+  });
+  // Identity = file→mtime map: detects ADDITIONS *and* REPLACEMENTS (retention
+  // keeps 15 — count-based watching goes blind once pruning starts) (1869).
+  // Same directory contract as reads: PULSE_HISTORY_DIR steers the watcher
+  // wherever the archives actually live, so subscribers never miss updates
+  // when the baseline sits outside the report dir (2411).
+  let lastSnapshot = null;
+  const watchDir = process.env.PULSE_HISTORY_DIR
+    ? path.resolve(process.env.PULSE_HISTORY_DIR)
+    : path.join(reportDir || process.cwd(), "history");
+  const watcher = setInterval(async () => {
+    try {
+      const files = (await fs.readdir(watchDir)).filter((f) => f.startsWith("trend-") && f.endsWith(".json"));
+      const snapshot = new Map();
+      for (const f of files) {
+        try {
+          const st = await fs.stat(path.join(watchDir, f));
+          snapshot.set(f, `${st.mtimeMs}:${st.size}`);
+        } catch { /* raced a delete */ }
+      }
+      if (lastSnapshot) {
+        const changed =
+          snapshot.size !== lastSnapshot.size ||
+          [...snapshot].some(([f, id]) => lastSnapshot.get(f) !== id);
+        if (changed) {
+          // Spec method name is notifications/resources/updated (1871).
+          for (const res of sseClients) {
+            try {
+              res.write(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", method: "notifications/resources/updated", params: { uri: "pulse://runs/latest" } })}\n\n`);
+            } catch { /* client vanished; close handler cleans up */ }
+          }
+        }
+      }
+      lastSnapshot = snapshot;
+    } catch (e) {
+      // Absent dir at startup: record an EMPTY snapshot so the first archive
+      // created later is seen as a change and notified (2364) — while a dir
+      // that already has archives still suppresses the first tick.
+      if (e?.code === "ENOENT") {
+        if (lastSnapshot && lastSnapshot.size > 0) {
+          for (const res of sseClients) {
+            try {
+              res.write(`event: message\ndata: ${JSON.stringify({ jsonrpc: "2.0", method: "notifications/resources/updated", params: { uri: "pulse://runs/latest" } })}\n\n`);
+            } catch { /* client vanished */ }
+          }
+        }
+        lastSnapshot = new Map();
+      }
+    }
+  }, 2000);
+  watcher.unref();
+
+  await new Promise((r) => server.listen(port, "127.0.0.1", () => r()));
+  process.stderr.write(`[pulse-mcp] streamable-http listening on http://localhost:${port}/mcp\n`);
+  process.stderr.write(`[pulse-mcp] POST JSON-RPC to /mcp — GET /mcp opens SSE — DELETE closes the session.\n`);
+  return server;
+}
+
+// ============================================================
+// CODEOWNERS (subset sufficient for routing): one rule per line, last match
+// wins (GitHub semantics). Patterns are path prefixes with optional globs —
+// we match on the spec_file path. @org/team and @user both kept verbatim;
+// email owners supported too.
+// ============================================================
+const CODEOWNERS_CACHE = { path: null, rules: [], mtimeMs: 0 };
+
+function parseCodeowners(text) {
+  const rules = [];
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    // format: <pattern> @owner1 @owner2 ... (owners required)
+    const parts = line.split(/\s+/);
+    if (parts.length < 2) continue;
+    rules.push({ pattern: normalizeOwnerPattern(parts[0]), owners: parts.slice(1) });
+  }
+  return rules; // order = file order; LAST match wins at lookup time
+}
+
+function normalizeOwnerPattern(pat) {
+  // GitHub CODEOWNERS: leading "/" anchors to repo root; no leading slash =
+  // matches at any depth (gitignore-style). "/dir/" form = directory.
+  // The anchored flag rides along so matching can honor root anchoring (2424).
+  if (pat.startsWith("/")) return { rooted: true, pat: pat.slice(1) };
+  return { rooted: false, pat };
+}
+
+function ownerPatternMatches(pattern, filePath) {
+  // pattern is { rooted, pat } from normalizeOwnerPattern.
+  // Supported forms: exact path, dir/ (matches anything under it), and
+  // single-* globs ("*.spec.js", "src/*"). Rooted patterns must match from
+  // the repo root (no nested-directory false positives); unrooted patterns
+  // keep gitignore-style any-depth semantics.
+  const { rooted, pat } = pattern;
+  const p = pat.endsWith("/") ? pat.slice(0, -1) : pat;
+  if (p.includes("*")) {
+    const escape = (x) => x.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+    // Dir-or-file glob (`*.spec.js` file, `**/e2e` directory). "**/" matches
+    // ZERO or more directory components (gitignore-style): "**/e2e" owns
+    // root-level "e2e/login.spec.ts" and nested
+    // "packages/cart/e2e/login.spec.ts"; "/tests/**/login.spec.ts" matches
+    // "tests/login.spec.ts". Single "*" spans within one path segment, so
+    // "*.spec.js" keeps rejecting "login.spec.ts" and "x.spec.js.old"
+    // (CodeRabbit re-review).
+    let rxSrc = "";
+    for (let i = 0; i < p.length; ) {
+      if (p.startsWith("**/", i)) {
+        rxSrc += "(?:[^/]+/)*"; // zero or more directory components
+        i += 3;
+      } else if (p[i] === "*") {
+        rxSrc += "[^/]*"; // spans one segment
+        i += 1;
+      } else {
+        // accumulate a literal run up to the next wildcard
+        let j = i;
+        while (j < p.length && !p.startsWith("**/", j) && p[j] !== "*") j += 1;
+        rxSrc += escape(p.slice(i, j));
+        i = j;
+      }
+    }
+    const rx = new RegExp("^" + rxSrc + "($|/)");
+    if (rooted) return rx.test(filePath);
+    // Unrooted: match the whole path, or any "/"-delimited tail of it. The
+    // old fallback only checked the prefix before "*", so "*.spec.js"
+    // false-matched "tests/login.spec.ts" via an empty prefix (2429).
+    if (rx.test(filePath)) return true;
+    let idx = filePath.indexOf("/");
+    while (idx >= 0) {
+      if (rx.test(filePath.slice(idx + 1))) return true;
+      idx = filePath.indexOf("/", idx + 1);
+    }
+    return false;
+  }
+  if (pat.endsWith("/")) {
+    return rooted
+      ? filePath.startsWith(p + "/")
+      : filePath.startsWith(p + "/") || filePath.includes("/" + p + "/");
+  }
+  // dir-or-file prefix: "src/lib" matches src/lib/x.ts and src/lib.ts
+  return rooted
+    ? filePath.startsWith(p)
+    : filePath.startsWith(p) || filePath.includes("/" + p);
+}
+
+function ownersForFile(rules, filePath) {
+  let owners = null;
+  for (const r of rules) {
+    if (ownerPatternMatches(r.pattern, filePath)) owners = r.owners;
+  }
+  return owners; // last match wins; null = no ownership
+}
+
+/** Resolve owners for a test row (cache the CODEOWNERS file per process). */
+async function resolveOwners(dir, test) {
+  const candidates = [
+    path.join(dir, ".github", "CODEOWNERS"),
+    path.resolve(dir, "..", ".github", "CODEOWNERS"),
+    path.join(dir, "docs", "CODEOWNERS"),
+    path.join(dir, "CODEOWNERS"),
+    ".github/CODEOWNERS", // repo-root fallback when report dir != repo root
+  ];
+  for (const c of candidates) {
+    try {
+      const st = await fs.stat(c);
+      if (!st.isFile()) continue;
+      if (CODEOWNERS_CACHE.path !== c || CODEOWNERS_CACHE.mtimeMs !== st.mtimeMs) {
+        // Parse BEFORE assigning cache identity: concurrent readers must never
+        // observe a valid-looking cache with empty/stale rules (2425).
+        const rules = parseCodeowners(await fs.readFile(c, "utf-8"));
+        CODEOWNERS_CACHE.path = c;
+        CODEOWNERS_CACHE.mtimeMs = st.mtimeMs;
+        CODEOWNERS_CACHE.rules = rules;
+      }
+      const key = test.spec_file || test.name || "";
+      const owners = ownersForFile(CODEOWNERS_CACHE.rules, key);
+      if (owners) return owners;
+    } catch {
+      /* absent candidate — try next */
+    }
+  }
+  return null;
+}
+
+// ============================================================
 // Main loop
 // ============================================================
 
 async function main() {
+  // Transport selection: stdio (default) or streamable-http (--http/--port/PULSE_MCP_HTTP_PORT).
+  const wantsHttp =
+    process.argv.includes("--http") ||
+    process.env.PULSE_MCP_HTTP_PORT != null;
+  if (wantsHttp) {
+    const portIdx = process.argv.indexOf("--port");
+    const portArg = portIdx >= 0 ? process.argv[portIdx + 1] : undefined;
+    const port = parseInt(portArg, 10) || parseInt(process.env.PULSE_MCP_HTTP_PORT, 10) || 7860;
+    // Resolve the report dir FIRST so the archive watcher binds to the real
+    // history path, not cwd/history (1865).
+    await resolveReportDir().catch((e) => debug(`report dir resolution deferred: ${e.message}`));
+    debug(`report dir: ${reportDir}`);
+    await startHttpServer(port);
+    // HTTP server keeps the process alive; no stdin loop needed.
+    process.on("SIGTERM", () => process.exit(0));
+    process.on("SIGINT", () => process.exit(0));
+    return;
+  }
+
   // Never let stdout protocol writes crash on client disconnect
   process.stdout.on("error", (e) => {
     if (e.code === "EPIPE") process.exit(0);

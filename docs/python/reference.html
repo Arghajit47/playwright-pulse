@@ -128,6 +128,16 @@
             navigation, detached) and mapped to remediation strategies, rendered in failure
             groups and the run brief; unknown signatures honestly yield
             <code>null</code>.</li>
+          <li><strong>Coming in 1.0.3</strong> (on the dev branch, not yet on PyPI):
+            <code>pulse_predict</code> — least-squares pass-rate projection with a
+            breach-in-N estimate against <code>passRateFloor</code>;
+            <code>pulse_quarantine_readiness</code> — tests misbehaving in
+            <code>minRuns</code>+ consecutive archived runs; MCP resources
+            (<code>pulse://summary/latest</code>, <code>pulse://runs/latest</code>,
+            <code>pulse://trends/recent</code>, <code>pulse://report/current</code>,
+            <code>pulse://trace/&lt;id&gt;</code>) over an SSE watcher that follows
+            <code>PULSE_HISTORY_DIR</code>; and PNG trend export (JS parity: JS keeps
+            CSV/JSON only by design).</li>
         </ul>
         <h2>Version 1.0.1</h2>
         <ul>

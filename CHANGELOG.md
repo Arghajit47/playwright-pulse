@@ -1,5 +1,18 @@
 # 📜 Changelog
 
+## **Version 0.3.7**
+
+**🚀 Update Highlights**
+
+- **🔒 MCP hardening (mcp-server)**: trace attachment sandbox rejects symlink-chain escapes; session ids validated AFTER an expiry sweep in POST/GET/DELETE (framed 404s, every error carries Content-Length); loopback bind auto-trusts localhost browser origins (port stripped before compare — `localhost:5173` works, non-allowlisted hosts 403); history watcher follows `PULSE_HISTORY_DIR` like reads; deleting the last archive pushes an empty-snapshot notification.
+- **✨ Gate/notify/trends fixes**: gate rejects unknown args (exit 2), casts policy/flag operands safely (bad values are config errors, not tracebacks), honors explicit `--drift-pct 0` and policy-file `requireBaseline`; notify split HTTP-status vs transport errors with clean diagnostics, resolves the report directory from `--outputDir`, `PULSE_REPORT_DIR` or the Playwright config, and fails fast when curl is missing; trends CSV guards OWASP formula injection (cells starting `=+-@` are neutralized); the CSV/JSON export always samples the newest run (oldest rows even out at capacity, newest bar never silently dropped) — PNG export remains PY-side (JS keeps zero deps).
+- **📌 Reporter**: spec file paths are repo-relative (fallback basename) in annotations and CODEOWNERS routing.
+
+**🧪 Verification (0.3.7)**
+
+- End-to-end against a real consumer project (juliaHub-assignment, 67 tests: 32 passed / 7 failed / 1 flaky): reporter JSON (retryHistory, ANSI errorMessage, custom logo), `generate-report` HTML (2.3 MB, charts + failures rendered), `generate-trend` archives + csv/json, `pulse-gate` PASS exit 0, stdio MCP 13 tools (`stabilityScore` 88 across 9 archives), `pulse-notify --annotations` (8 annotations), shard `merge-pulse-report` (2×67 → 134 rows).
+- Local build parity: tarball vs registry 0.3.6 diffed per artifact (reporter 8 lines, gate 241, mcp 774, notify 341, trends 122).
+
 ## **Version 0.3.6**
 
 **🚀 Update Highlights**

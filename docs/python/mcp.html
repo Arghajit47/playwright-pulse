@@ -6,7 +6,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="title" content="MCP Server (AI Agents) | Pytest-Pulse (Python)">
   <meta name="description"
-    content="Wire AI agents (Cursor, Claude, VS Code, Hermes) into your pytest-pulse-report reports with the built-in MCP server — 12 read-only tools covering summaries, failure triage, trace inspection, trends and performance.">
+    content="Wire AI agents (Cursor, Claude, VS Code, Hermes) into your pytest-pulse-report reports with the built-in MCP server — 12 read-only tools covering summaries, failure triage, trace inspection, trends and performance (v1.0.2; 1.0.3 adds pulse_predict + pulse_quarantine_readiness).">
   <meta name="keywords"
     content="Pytest, Playwright, MCP, Model Context Protocol, AI Agents, Cursor, Claude, VS Code, Test Reporting, Python, pytest-pulse-report">
   <meta name="author" content="Arghajit Singha">
@@ -15,13 +15,13 @@
   <meta property="og:url" content="https://arghajit47.github.io/playwright-pulse/python/mcp.html">
   <meta property="og:title" content="MCP Server (AI Agents) | Pytest-Pulse (Python)">
   <meta property="og:description"
-    content="Wire AI agents into your pytest-pulse-report reports with the built-in MCP server — 12 read-only tools covering summaries, failure triage, trace inspection, trends and performance.">
+    content="Wire AI agents into your pytest-pulse-report reports with the built-in MCP server — 12 read-only tools covering summaries, failure triage, trace inspection, trends and performance (v1.0.2; 1.0.3 adds pulse_predict + pulse_quarantine_readiness).">
   <meta property="og:image" content="https://arghajit47.github.io/playwright-pulse/asset/FullLogo.png">
   <meta name="twitter:card" content="website">
   <meta name="twitter:url" content="https://arghajit47.github.io/playwright-pulse/python/mcp.html">
   <meta name="twitter:title" content="MCP Server (AI Agents) | Pytest-Pulse (Python)">
   <meta name="twitter:description"
-    content="Wire AI agents into your pytest-pulse-report reports with the built-in MCP server — 12 read-only tools covering summaries, failure triage, trace inspection, trends and performance.">
+    content="Wire AI agents into your pytest-pulse-report reports with the built-in MCP server — 12 read-only tools covering summaries, failure triage, trace inspection, trends and performance (v1.0.2; 1.0.3 adds pulse_predict + pulse_quarantine_readiness).">
   <meta name="twitter:image" content="https://arghajit47.github.io/playwright-pulse/asset/FullLogo.png">
   <title>MCP Server (AI Agents) | Pytest-Pulse (Python)</title>
   <link rel="icon" href="../asset/logo.png" type="image/png" sizes="32x32" />
@@ -176,6 +176,15 @@
             </tr>
           </tbody>
         </table>
+        <p><strong>Coming in 1.0.3</strong> (on the dev branch, not yet on PyPI):
+          <code>pulse_predict</code> — least-squares pass-rate projection with a
+          breach-in-N estimate against <code>passRateFloor</code>; and
+          <code>pulse_quarantine_readiness</code> — tests misbehaving in
+          <code>minRuns</code>+ consecutive archived runs, feeding the gate's
+          quarantine skill. The next release also adds <strong>MCP resources</strong>
+          (<code>pulse://summary/latest</code>, <code>pulse://runs/latest</code>,
+          <code>pulse://trends/recent</code>, <code>pulse://report/current</code>,
+          <code>pulse://trace/&lt;id&gt;</code>).
 
         <h2>One-click prompts</h2>
         <p>MCP clients (Claude Desktop, Cursor) can invoke curated workflows directly:</p>

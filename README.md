@@ -204,6 +204,25 @@ npx generate-report
 
 NOTE: Email will be sent with a light-weight html file, which can be opened in mail preview application.
 
+## 🤖 New in 0.3.7 — MCP intelligence, multi-provider CI, quarantine
+
+**Pass-rate prediction (`pulse_predict`)** — the MCP server fits a least-squares line to your archived pass rates and projects when a `passRateFloor` policy will be breached:
+
+```
+pulse_predict({ passRateFloor: 90 })
+→ "Pass rate degrading at 2.86 pts/run — projecting floor 90% in ~8 run(s)."
+```
+
+Honest verdicts (`improving` / `degrading` / `flat`) with no projection from flat data.
+
+**Quarantine workflow (`pulse-notify --quarantine`)** — lists tests that misbehaved in `--quarantine-min-runs` (default 2)+ consecutive archived runs, emits the ready-to-paste `isQuarantined` Set + a `test.beforeEach` hook for a test-loaded fixture module (never `playwright.config.ts`), and `--fail-on-quarantine` exits 1 for CI-post flows.
+
+**Multi-provider PR comments** — `pulse-notify --pr-comment` now auto-detects GitHub, GitLab and Bitbucket from the origin remote (URL and SCP forms, self-hosted via `GITLAB_API_URL`/`BITBUCKET_API_URL`) and posts/updates the marker-keyed brief comment. Both API overrides must be `https` — cleartext overrides exit 2, and the URL is never echoed (credentials can't leak through the error path).
+
+**Annotations with routing** — `pulse-notify --annotations` resolves the report directory from your `playwright.config` (`outputDir`/`outputFile`) and routes failed tests to their CODEOWNERS (repo-relative spec paths, root-anchored globs, `**/` zero-component semantics); annotation messages read the reporter's `errorMessage` field.
+
+**MCP hardening** — 13 read-only tools, five `pulse://` resources, and SSE updates for `pulse://runs/latest`: trace attachment sandbox rejects symlink escapes; session ids validated after an expiry sweep; loopback origins auto-trusted on the localhost bind; history watcher follows `PULSE_HISTORY_DIR` and notifies archive add/replace/delete.
+
 ## 🤖 AI Analysis
 
 The dashboard includes AI-powered test analysis that provides:
@@ -248,6 +267,7 @@ Omit `--outputDir` to auto-detect from your `playwright.config.ts` (or set the `
 | `pulse_compare_runs`       | What changed vs the last run: newly broken / fixed / still broken                                       |
 | `pulse_get_performance`    | Slowest tests & steps, CI time wasted on retries, per-test duration trend ("login got 38% slower")      |
 | `pulse_get_brief`          | Ready-to-paste markdown standup brief of the run, for Slack/email                                       |
+| `pulse_predict`            | **New in 0.3.7** — least-squares pass-rate trend; projects when a `passRateFloor` policy is breached     |
 
 ### 3. One-click prompts
 

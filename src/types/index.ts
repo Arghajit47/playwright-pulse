@@ -90,6 +90,8 @@ export interface TestRun {
   flaky?: number;
   duration: number; // total duration for the run
   environment?: EnvDetails | EnvDetails[]; // Single for non-sharded, array for merged sharded reports
+  /** Git branch the run executed on (PULSE_BRANCH > GITHUB_HEAD_REF > GIT_BRANCH). Optional for per-branch baselines. */
+  branch?: string;
 }
 
 export interface TrendDataPoint {

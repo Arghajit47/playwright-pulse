@@ -21,7 +21,23 @@ try {
 const DEFAULT_OUTPUT_DIR = "pulse-report";
 const HISTORY_SUBDIR = "history"; // Subdirectory for historical JSON files
 const HISTORY_FILE_PREFIX = "trend-";
+const argv = process.argv.slice(2);
+const argIndex = (flag) => argv.indexOf(flag);
+const argValue = (flag) => (argIndex(flag) >= 0 ? argv[argIndex(flag) + 1] : undefined);
 const MAX_HISTORY_FILES = 15; // Store last 15 runs
+// Age-based pruning: --prune 90d deletes archives older than 90 days (takes
+// precedence over the count-based keeps-15 default; both can coexist).
+const PRUNE_ARG = argValue("--prune");
+const PRUNE_DAYS = (() => {
+  if (argIndex("--prune") < 0) return null; // flag absent → count-based default
+  const m = typeof PRUNE_ARG === "string" ? PRUNE_ARG.match(/^([0-9]+)d?$/) : null;
+  // Missing operand (trailing --prune) or a non-Nd value are both misconfigs.
+  if (!m) {
+    console.error(chalk.red("generate-trend: --prune expects a number of days, e.g. --prune 90d"));
+    process.exit(2);
+  }
+  return parseInt(m[1], 10);
+})();
 
 const args = process.argv.slice(2);
 let customOutputDir = null;
@@ -92,6 +108,29 @@ async function archiveCurrentRunData() {
     const newHistoryFileName = `${HISTORY_FILE_PREFIX}${runTimestampMs}.json`;
     const newHistoryFilePath = path.join(historyDir, newHistoryFileName);
 
+    // Branch tag for per-branch baselines: explicit --branch wins, then the
+    // report's own run.branch, then CI environment detection. Stored on the
+    // ARCHIVE's run object (the reader side filters on it).
+    // (indexOf == -1 must NOT resolve to argv[0] — guard with argValue-style lookup.)
+    const branchFlagIdx = process.argv.indexOf("--branch");
+    if (branchFlagIdx >= 0) {
+      const operand = process.argv[branchFlagIdx + 1];
+      if (!operand || operand === "--branch" || operand.startsWith("--")) {
+        console.error(chalk.red('generate-trend: --branch requires a name operand (e.g. --branch "feature/login")'));
+        process.exit(2);
+      }
+    }
+    const archiveBranch =
+      (branchFlagIdx >= 0 ? process.argv[branchFlagIdx + 1] : undefined) ||
+      currentReportData?.run?.branch ||
+      process.env.PULSE_BRANCH ||
+      process.env.GITHUB_HEAD_REF ||
+      process.env.GIT_BRANCH ||
+      "";
+    if (archiveBranch && currentReportData?.run) {
+      currentReportData.run.branch = archiveBranch;
+    }
+
     // 4. Write the current run's data to the new history file
     // console.log(chalk.blue(`Saving current run data to: ${newHistoryFilePath}`));
     await fs.writeFile(
@@ -103,6 +142,7 @@ async function archiveCurrentRunData() {
 
     // 5. Prune old history files
     await pruneOldHistoryFiles(historyDir);
+    await exportTrends(historyDir, path.dirname(historyDir));
   } catch (error) {
     console.error(
       chalk.red(`Error in archiveCurrentRunData: ${error.message}`)
@@ -129,11 +169,17 @@ async function pruneOldHistoryFiles(historyDir) {
       .filter((file) => !isNaN(file.timestamp))
       .sort((a, b) => a.timestamp - b.timestamp); // Sort ascending (oldest first)
 
-    if (historyJsonFiles.length > MAX_HISTORY_FILES) {
-      const filesToDelete = historyJsonFiles.slice(
+    const cutoff = PRUNE_DAYS != null ? Date.now() - PRUNE_DAYS * 24 * 60 * 60 * 1000 : null;
+    let filesToDelete = [];
+    if (cutoff != null) {
+      filesToDelete = historyJsonFiles.filter((f) => f.timestamp < cutoff);
+    } else if (historyJsonFiles.length > MAX_HISTORY_FILES) {
+      filesToDelete = historyJsonFiles.slice(
         0,
         historyJsonFiles.length - MAX_HISTORY_FILES
       );
+    }
+    if (filesToDelete.length > 0) {
       console.log(
         chalk.yellow(
           `Found ${historyJsonFiles.length} history files. Pruning ${filesToDelete.length} oldest file(s)...`
@@ -163,6 +209,74 @@ async function pruneOldHistoryFiles(historyDir) {
     );
     // Don't exit for pruning errors, as saving the current run is more critical
   }
+}
+
+// Validate --export BEFORE any archive write/prune runs (fail-fast):
+// a trailing --export or a bogus format must not complete side effects first.
+argIndex("--export") >= 0 &&
+  (() => {
+    const fmt = argValue("--export");
+    if (fmt !== undefined && fmt !== "csv" && fmt !== "json") {
+      console.error(chalk.red(`generate-trend: --export expects csv or json (got "${fmt}")`));
+      process.exit(2);
+    }
+    if (fmt === undefined && argIndex("--export") !== argv.length - 1 && !/^--?[a-z]/.test(argv[argIndex("--export") + 1] || "--")) {
+      // operand exists but is another flag → user forgot the format
+      console.error(chalk.red('generate-trend: --export requires a format operand (csv|json)'));
+      process.exit(2);
+    }
+    if (fmt === undefined && argIndex("--export") === argv.length - 1 && argv.length > 1) {
+      // trailing --export: default csv, but only when unambiguous — keep csv
+      return;
+    }
+  })();
+
+function csvCell(v) {
+  let str = String(v ?? "");
+  // OWASP CSV injection: a leading formula character (=+-@ plus tab/CR)
+  // would execute in spreadsheet software. Neutralize before quoting —
+  // quoting alone does not defang the prefix (2424-era CodeRabbit).
+  if (/^[=+\-@\t\r]/.test(str)) str = `'${str}`;
+  return /["\n,]/.test(str) ? '"' + str.replace(/"/g, '""') + '"' : str;
+}
+
+async function exportTrends(historyDir, outDir) {
+  const fmt = argIndex("--export") >= 0 ? (argValue("--export") || "csv") : null;
+  if (!fmt) return;
+  if (!["csv", "json"].includes(fmt)) {
+    console.error(chalk.red(`generate-trend: --export expects csv or json (got "${fmt}")`));
+    process.exit(2);
+  }
+  const files = (await fs.readdir(historyDir))
+    .filter((f) => f.startsWith(HISTORY_FILE_PREFIX) && f.endsWith(".json"))
+    .sort((a, b) => parseInt(a.slice(6), 10) - parseInt(b.slice(6), 10));
+  const rows = [];
+  for (const f of files) {
+    try {
+      const d = JSON.parse(await fs.readFile(path.join(historyDir, f), "utf-8"));
+      const r = d.run || {};
+      const total = r.totalTests ?? (d.results || []).length;
+      rows.push({
+        timestamp: new Date(r.timestamp ?? parseInt(f.slice(6), 10)).toISOString(),
+        branch: r.branch ?? "",
+        total,
+        passed: r.passed ?? 0,
+        failed: r.failed ?? 0,
+        skipped: r.skipped ?? 0,
+        flaky: r.flaky ?? 0,
+        passRatePct: total ? Math.round(((r.passed ?? 0) + (r.flaky ?? 0)) / total * 1000) / 10 : "",
+        durationMs: r.duration ?? "",
+      });
+    } catch { /* skip unreadable archive */ }
+  }
+  const out = fmt === "csv"
+    ? ["timestamp,branch,total,passed,failed,skipped,flaky,passRatePct,durationMs"]
+        .concat(rows.map((r) => Object.values(r).map(csvCell).join(",")))
+        .join("\n")
+    : JSON.stringify(rows, null, 2);
+  const outFile = path.join(outDir, fmt === "csv" ? "pulse-trends.csv" : "pulse-trends.json");
+  await fs.writeFile(outFile, out);
+  console.log(chalk.blue(`Trend table exported: ${outFile} (${rows.length} run(s))`));
 }
 
 // Main execution
