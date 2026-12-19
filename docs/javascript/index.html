@@ -196,6 +196,17 @@
           </li>
         </ul>
         <p>
+          New in v0.3.7: the <a href="mcp.html">MCP server</a> ships hardened
+          request handling — 13 read-only tools for summaries, failure triage,
+          trace.zip inspection, trends, pass-rate prediction
+          (<code>pulse_predict</code>) and standup briefs; gate, notify and
+          trends export get cleaner config-error and CSV hardening. The
+          <a href="mcp.html">resources</a> (<code>pulse://summary/latest</code>,
+          <code>pulse://runs/latest</code>, <code>pulse://trends/recent</code>,
+          <code>pulse://report/current</code>, <code>pulse://trace/&lt;id&gt;</code>)
+          stream updates to agents over SSE as runs archive.
+        </p>
+        <p>
           See <a href="reporters-scripts.html">Reporters &amp; Scripts</a> for
           the full command reference, and
           <a href="mcp.html">MCP Server</a> for the new trends and failure-group
