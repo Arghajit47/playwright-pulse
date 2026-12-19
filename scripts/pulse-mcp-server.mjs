@@ -2439,18 +2439,26 @@ function ownerPatternMatches(pattern, filePath) {
   const { rooted, pat } = pattern;
   const p = pat.endsWith("/") ? pat.slice(0, -1) : pat;
   if (p.includes("*")) {
+    const escape = (x) => x.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+    // Dir-or-file glob (`*.spec.js` file, `**/e2e` directory): the tail after
+    // a wildcard segment may continue below the directory, so anchor at a
+    // "/" boundary — "packages/cart/e2e/checkout.spec.ts" matches "**/e2e",
+    // while "login.spec.ts" still fails "*.spec.js" (extension anchored) and
+    // "x.spec.js.old" is rejected too (2453).
     const rx = new RegExp(
-      "^" + p.split("*").map((x) => x.replace(/[.+^${}()|[\]\\]/g, "\\$&")).join(".*") + "$"
+      "^" + p.split("*").map(escape).join(".*") + "($|/)"
     );
     if (rooted) return rx.test(filePath);
-    // Unrooted: the FULL glob must match at a permitted boundary — either the
-    // whole path or a "/"-delimited segment run inside it. The old fallback
-    // only checked the prefix before "*", so "*.spec.js" false-matched
-    // "tests/login.spec.ts" via an empty prefix (2429-era re-review).
+    // Unrooted: match the whole path, or any "/"-delimited tail of it. The
+    // old fallback only checked the prefix before "*", so "*.spec.js"
+    // false-matched "tests/login.spec.ts" via an empty prefix (2429).
     if (rx.test(filePath)) return true;
-    const seg = filePath.indexOf("/" + p.split("*")[0]);
-    if (seg < 0) return false;
-    return rx.test(filePath.slice(seg + 1));
+    let idx = filePath.indexOf("/");
+    while (idx >= 0) {
+      if (rx.test(filePath.slice(idx + 1))) return true;
+      idx = filePath.indexOf("/", idx + 1);
+    }
+    return false;
   }
   if (pat.endsWith("/")) {
     return rooted

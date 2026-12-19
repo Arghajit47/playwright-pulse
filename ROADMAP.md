@@ -13,7 +13,7 @@ Status legend: `[ ] idea` — `[~] sketched` — `[x] shipped`.
 
 ## MCP surface
 
-- [x] **Resources** — five resources live (`pulse://summary/latest`, `pulse://runs/latest`, `pulse://trends/recent`, `pulse://report/current`, `pulse://trace/&lt;id&gt;`); `resources/list` + `resources/resources/templates/list` return them; HTTP SSE push on archive add/replace/delete (watcher follows `PULSE_HISTORY_DIR`), notification for `pulse://runs/latest`.
+- [x] **Resources** — five resources live (`pulse://summary/latest`, `pulse://runs/latest`, `pulse://trends/recent`, `pulse://report/current`, `pulse://trace/&lt;id&gt;`); `resources/list` returns them, `resources/templates/list` is implemented and currently returns an empty list; trace resources are enumerated only from the report's FIRST 20 results (rows beyond that are not discoverable via list). HTTP SSE push on archive add/replace/delete (watcher follows `PULSE_HISTORY_DIR`), notification for `pulse://runs/latest`.
 - [ ] **Subscriptions** — `resources/subscribe` is NOT implemented (no subscription capability advertised; SSE broadcast ≠ MCP subscription). Planned: advertise the capability, accept `resources/subscribe`, and per-resource push updates.
 - [x] **`pulse_get_trends --group-by project|browser`** — 1f462e7, worst-first slices w/ pass rate — trends sliced by Playwright project, browser, or custom `pulse_description`.
 - [x] **`pulse_predict`** — least-squares pass-rate fit, breach-in-N-runs when floor given (0421e14). Honest verdicts: improving/degrading/flat; no projection from flat data (caught live: degrading slope −2.86 was mislabeled 'flat' in v1).

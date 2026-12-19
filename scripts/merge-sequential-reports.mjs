@@ -102,21 +102,38 @@ export async function mergeSequentialReportsIfNeeded(customOutputDir, forceMerge
 
   // Legacy single-run files recorded basename-only spec paths (e.g. "x.spec.ts")
   // while newer runs store the full repo-relative path ("tests/x.spec.ts").
-  // When a legacy basename maps to exactly ONE qualified path in the set,
-  // normalize it to that path — otherwise one spec splits into two chart
-  // totals (2439). Candidates are qualified paths ONLY: basename-only keys
-  // can never be the upgrade target (a bare "x.spec.ts" duplicate must stay).
+  // Two coexistence shapes must be told apart (CodeRabbit 1453 vs 2439):
+  //   • WITHIN one run, both "x.spec.ts" AND "tests/x.spec.ts" appear — two
+  //     DISTINCT files; identity is not established, preserve both.
+  //   • ACROSS runs, a bare basename in older runs maps to exactly one
+  //     qualified path never duplicated inside any single run — the reporter
+  //     moved the file; upgrade so one spec doesn't split into two chart
+  //     totals.
   const qualified = [...new Set(allResultsFromAllFiles.map((r) => r.spec_file).filter((f) => f && f.includes("/")))];
   const basenameCounts = new Map();
   for (const p of qualified) {
     const b = path.basename(p);
     basenameCounts.set(b, (basenameCounts.get(b) || 0) + 1);
   }
+  // basename → runIds where it appears BARE, and → runIds carrying the qualified form
+  const bareRuns = new Map();
+  const qualifiedRuns = new Map();
+  for (const r of allResultsFromAllFiles) {
+    const f = r.spec_file;
+    if (!f) continue;
+    const bucket = f.includes("/") ? qualifiedRuns : bareRuns;
+    if (!bucket.has(f)) bucket.set(f, new Set());
+    bucket.get(f).add(r.runId);
+  }
   for (const r of allResultsFromAllFiles) {
     const f = r.spec_file;
     if (!f || f.includes("/")) continue;
     const hits = qualified.filter((p) => path.basename(p) === f);
-    if (hits.length === 1) r.spec_file = hits[0];
+    if (hits.length !== 1 || basenameCounts.get(f) !== 1) continue;
+    // Same-run coexistence → two distinct files, never merge them.
+    const qualifiedRunSet = qualifiedRuns.get(hits[0]) || new Set();
+    if (qualifiedRunSet.has(r.runId)) continue;
+    r.spec_file = hits[0];
   }
 
   // The results from individual run JSONs are already finalized and deduplicated by their own run's reporter.

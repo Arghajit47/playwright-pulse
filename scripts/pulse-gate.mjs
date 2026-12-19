@@ -98,7 +98,14 @@ function policyValue(flag) {
 }
 function numInt(flag, fallback) {
   const i = argIndex(flag);
-  if (i < 0) return fallback;
+  // An absent flag falls back to the policy file value — which JSON may carry
+  // as a numeric STRING. Normalize it here so line 143's Math.max/clamp can't
+  // silently degrade to NaN and select ALL archives (CodeRabbit 1453).
+  if (i < 0) {
+    if (fallback == null) return NaN;
+    const n = parseInt(String(fallback), 10);
+    return Number.isFinite(n) && String(n) === String(fallback).trim() ? n : NaN;
+  }
   const raw = args[i + 1];
   if (raw == null) return NaN; // flag present, operand missing
   const n = parseInt(raw, 10);
@@ -106,9 +113,19 @@ function numInt(flag, fallback) {
 }
 function numFloat(flag, fallback) {
   const i = argIndex(flag);
-  if (i < 0) return fallback;
+  // Same policy-string normalization; parseFloat is kept for CLI operands but
+  // the WHOLE operand must be numeric — "0oops" must exit 2, not parse as 0
+  // and silently disable the runtime budget (CodeRabbit 1453).
+  if (i < 0) {
+    if (fallback == null) return NaN;
+    const s = String(fallback).trim();
+    if (!/^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i.test(s)) return NaN;
+    return parseFloat(s);
+  }
   const raw = args[i + 1];
   if (raw == null) return NaN;
+  // Full-operand validity: partial numerics ("50oops") are misconfigurations.
+  if (!/^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i.test(String(raw).trim())) return NaN;
   const n = parseFloat(raw);
   return Number.isFinite(n) ? n : NaN;
 }
@@ -464,12 +481,14 @@ async function main() {
         wastedTests++;
         continue;
       }
-      if (Array.isArray(t.retryHistory)) {
+      if (Array.isArray(t.retryHistory) && t.retryHistory.length > 0) {
         // Waste model (matches pulse_get_performance): the report row IS the
         // initial attempt; retryHistory holds the re-attempts and the LAST
         // retryHistory entry produces the final status. So waste = row +
         // every retry except the last — for recovered AND permanently
-        // failed tests alike (CodeRabbit 478).
+        // failed tests alike (CodeRabbit 478). Empty history with the row
+        // included would bill a plain passing test as waste — guarded by the
+        // length check above, exactly as pulse_get_performance:1405 does.
         const wasteAttempts = [t, ...t.retryHistory.slice(0, -1)];
         const w = wasteAttempts.reduce((acc, r) => acc + (r.duration || 0), 0);
         if (w > 0) {

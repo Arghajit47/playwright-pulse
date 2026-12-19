@@ -164,16 +164,17 @@ function providerApi(provider) {
     const base = process.env.GITLAB_API_URL || "https://gitlab.com/api/v4";
     // PRIVATE-TOKEN travels in a header — never let an explicit override send
     // credentials over cleartext; don't rely on a later redirect (CWE-319).
+    // The diagnostic must NOT echo the URL: overrides may embed credentials.
     if (new URL(base).protocol !== "https:") {
-      console.error(chalk.red(`pulse-notify: GITLAB_API_URL must be https (got ${base}) — tokens would transit in plaintext`));
+      console.error(chalk.red("pulse-notify: GITLAB_API_URL must be https — tokens would transit in plaintext"));
       process.exit(2);
     }
     return `${base}/projects/${encodeURIComponent(providerRepoSlug(provider))}`;
   }
   const base = process.env.BITBUCKET_API_URL || "https://api.bitbucket.org/2.0";
-  // Same cleartext guard for Basic auth.
+  // Same cleartext guard for Basic auth; URL never echoed (may carry creds).
   if (new URL(base).protocol !== "https:") {
-    console.error(chalk.red(`pulse-notify: BITBUCKET_API_URL must be https (got ${base}) — credentials would transit in plaintext`));
+    console.error(chalk.red("pulse-notify: BITBUCKET_API_URL must be https — credentials would transit in plaintext"));
     process.exit(2);
   }
   return `${base}/repositories/${providerRepoSlug(provider)}`;
@@ -273,8 +274,7 @@ async function doQuarantine(dir) {
     `${q.count} test(s) misbehaved in ${q.minRuns}+ consecutive runs (window: ${q.windowRuns}). Flake is not a one-off — quarantine while triaging:`,
     "",
     "```js",
-    "// 1) In a data module (e.g. pulse-quarantine.json or pulseQuarantine.js):",
-    "import { test } from \"@playwright/test\";",
+    "// 1) In a data module — pulseQuarantine.js (data only, no Playwright):",
     "",
     "export const isQuarantined = new Set([",
     // identity strings are the testKey contract (name + [`browser`] tag);
@@ -284,7 +284,8 @@ async function doQuarantine(dir) {
     "",
     "// 2) In a test-loaded fixture module or your test files — NOT in",
     "// playwright.config.ts (Playwright forbids test.beforeEach at config load):",
-    "import { isQuarantined } from \"./pulseQuarantine\";",
+    'import { test } from "@playwright/test";',
+    'import { isQuarantined } from "./pulseQuarantine.js";',
     "",
     "test.beforeEach(({ }, testInfo) => {",
     '  const id = testInfo.titlePath.join(" > ");',
