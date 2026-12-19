@@ -143,8 +143,15 @@ function numFloat(flag, fallback) {
   for (const [key, flag, wantsInt] of checks) {
     const v = policyValue(flag);
     if (v == null) continue;
-    const n = wantsInt ? Number.parseInt(String(v), 10) : Number(String(v));
-    if (!Number.isFinite(n) || String(n) !== String(v).trim()) badPolicy.push(`${key}=${JSON.stringify(v)} (expects a number)`);
+    // Numeric syntax + finiteness, not canonical spelling: policy "50.0" is
+    // the same number as --drift-pct 50.0 and must be accepted; "50oops"
+    // stays invalid (CodeRabbit re-review).
+    const s = String(v).trim();
+    const n = wantsInt ? Number.parseInt(s, 10) : Number(s);
+    const syntaxOk = wantsInt
+      ? /^[+-]?\d+$/.test(s)
+      : /^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i.test(s);
+    if (!Number.isFinite(n) || !syntaxOk) badPolicy.push(`${key}=${JSON.stringify(v)} (expects a number)`);
   }
   if (badPolicy.length > 0) {
     console.error(chalk.red(`pulse-gate: invalid policy value(s) — ${badPolicy.join("; ")}`));

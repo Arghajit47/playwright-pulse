@@ -240,7 +240,10 @@ async function doAnnotations(dir) {
     const escData = (v) => String(v).replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
     const file = escProp(t.spec_file || "unknown.spec.js");
     const title = escProp(`Pulse ${st}`);
-    const msg = `${st.toUpperCase()}: ${t.name.replace(/[\n\r]/g, " ").slice(0, 180)}${t.message ? " — " + String(t.message).split("\n")[0].slice(0, 160) : ""}`;
+    // The reporter stores failure text in errorMessage (message is legacy);
+    // without it annotations omits the available failure reason.
+    const errText = t.errorMessage ?? t.message;
+    const msg = `${st.toUpperCase()}: ${t.name.replace(/[\n\r]/g, " ").slice(0, 180)}${errText ? " — " + String(errText).split("\n")[0].slice(0, 160) : ""}`;
     // ::error emits on stdout; GitHub Actions picks them up
     console.log(`::error file=${file},line=1,title=${title}::${escData(msg)}`);
   }
@@ -253,8 +256,15 @@ async function doAnnotations(dir) {
 async function doQuarantine(dir) {
   const minRuns = (() => {
     const raw = argValue("--quarantine-min-runs") ?? process.env.PULSE_QUARANTINE_MIN_RUNS ?? 2;
-    const n = parseInt(raw, 10);
-    if (!Number.isFinite(n) || n < 1) {
+    // FULL-operand validation: "2.5" and "2runs" are misconfigurations, not
+    // silent truncations to 2 (CodeRabbit re-review).
+    const s = String(raw).trim();
+    if (!/^\d+$/.test(s)) {
+      console.error(chalk.red("pulse-notify: --quarantine-min-runs needs a positive integer"));
+      process.exit(2);
+    }
+    const n = parseInt(s, 10);
+    if (n < 1) {
       console.error(chalk.red("pulse-notify: --quarantine-min-runs needs a positive integer"));
       process.exit(2);
     }

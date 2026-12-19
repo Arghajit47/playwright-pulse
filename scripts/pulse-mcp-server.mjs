@@ -2440,14 +2440,30 @@ function ownerPatternMatches(pattern, filePath) {
   const p = pat.endsWith("/") ? pat.slice(0, -1) : pat;
   if (p.includes("*")) {
     const escape = (x) => x.replace(/[.+^${}()|[\]\\]/g, "\\$&");
-    // Dir-or-file glob (`*.spec.js` file, `**/e2e` directory): the tail after
-    // a wildcard segment may continue below the directory, so anchor at a
-    // "/" boundary — "packages/cart/e2e/checkout.spec.ts" matches "**/e2e",
-    // while "login.spec.ts" still fails "*.spec.js" (extension anchored) and
-    // "x.spec.js.old" is rejected too (2453).
-    const rx = new RegExp(
-      "^" + p.split("*").map(escape).join(".*") + "($|/)"
-    );
+    // Dir-or-file glob (`*.spec.js` file, `**/e2e` directory). "**/" matches
+    // ZERO or more directory components (gitignore-style): "**/e2e" owns
+    // root-level "e2e/login.spec.ts" and nested
+    // "packages/cart/e2e/login.spec.ts"; "/tests/**/login.spec.ts" matches
+    // "tests/login.spec.ts". Single "*" spans within one path segment, so
+    // "*.spec.js" keeps rejecting "login.spec.ts" and "x.spec.js.old"
+    // (CodeRabbit re-review).
+    let rxSrc = "";
+    for (let i = 0; i < p.length; ) {
+      if (p.startsWith("**/", i)) {
+        rxSrc += "(?:[^/]+/)*"; // zero or more directory components
+        i += 3;
+      } else if (p[i] === "*") {
+        rxSrc += "[^/]*"; // spans one segment
+        i += 1;
+      } else {
+        // accumulate a literal run up to the next wildcard
+        let j = i;
+        while (j < p.length && !p.startsWith("**/", j) && p[j] !== "*") j += 1;
+        rxSrc += escape(p.slice(i, j));
+        i = j;
+      }
+    }
+    const rx = new RegExp("^" + rxSrc + "($|/)");
     if (rooted) return rx.test(filePath);
     // Unrooted: match the whole path, or any "/"-delimited tail of it. The
     // old fallback only checked the prefix before "*", so "*.spec.js"

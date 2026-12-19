@@ -130,9 +130,14 @@ export async function mergeSequentialReportsIfNeeded(customOutputDir, forceMerge
     if (!f || f.includes("/")) continue;
     const hits = qualified.filter((p) => path.basename(p) === f);
     if (hits.length !== 1 || basenameCounts.get(f) !== 1) continue;
-    // Same-run coexistence → two distinct files, never merge them.
+    // Coexistence ANYWHERE in the inputs — the bare runs for this basename
+    // intersecting the candidate's qualified runs — means the two keys are
+    // distinct files: preserve the basename across ALL runs, including
+    // bare-only runs, which would otherwise inherit the other spec's
+    // durations (CodeRabbit re-review).
     const qualifiedRunSet = qualifiedRuns.get(hits[0]) || new Set();
-    if (qualifiedRunSet.has(r.runId)) continue;
+    const bareRunSet = bareRuns.get(f) || new Set();
+    if ([...bareRunSet].some((id) => qualifiedRunSet.has(id))) continue;
     r.spec_file = hits[0];
   }
 
