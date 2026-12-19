@@ -29,7 +29,7 @@ from pathlib import Path
 
 PROTOCOL_VERSION = "2025-06-18"
 SERVER_NAME = "pytest-pulse-mcp"
-SERVER_VERSION = "1.0.1"
+SERVER_VERSION = "1.0.3"
 
 # ---------------------------------------------------------------- args
 
