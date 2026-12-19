@@ -21,12 +21,14 @@
 | **pytest-xdist** | Each worker writes a shard; master merges them |
 | **Sequential runs** | Accumulate reports across runs with `--pulse-no-reset` |
 | **AI Failure Analyzer** | Client-side Claude / OpenAI analysis in the report |
-| **MCP server** | Built-in Model Context Protocol server — AI agents analyze your report via 12 tools, zero dependencies |
+| **MCP server** | Built-in Model Context Protocol server — AI agents analyze your report via 14 tools and five pulse:// resources, zero dependencies |
 | **Trend history** | Archive runs for historical charts |
 | **CI quality gate** | `pulse-gate` — newly-broken / flaky-budget / duration-drift policy, exit 1 blocks the pipeline |
 | **GitHub emitters** | `pulse-notify` — run brief to `$GITHUB_STEP_SUMMARY` or a persistent PR comment |
 | **Stability analytics** | `stabilityScore`, per-test `flakeRatePercent`, `failureLedger` via `pulse_get_trends` (MCP) |
 | **Playbook hints** | Failure groups carry concrete remediation strategies (timeout/locator/network/assertion/…) |
+| **Pass-rate prediction** | `pulse_predict` — least-squares trend over the archived window; projects when a `passRateFloor` policy is breached |
+| **Quarantine** | `pulse-notify --quarantine` — emits the exact-identity skip set for tests misbehaving in N+ consecutive runs; `pulse_quarantine_readiness` (MCP) tracks streak decay |
 
 ---
 
@@ -168,7 +170,7 @@ def test_checkout(page, pulse_step):
 | `send-email` | Send report via SMTP |
 | `generate-email-report` | Lightweight email summary HTML |
 | `generate-trend` | Archive current run for trend history |
-| `pulse-mcp` | MCP server for AI agents (12 tools + 3 prompts) |
+| `pulse-mcp` | MCP server for AI agents (14 tools, 5 resources + SSE, 3 prompts) |
 | `pulse-gate` | CI quality gate — exits 1 on newly-broken vs baseline, flake budget (`--max-flaky`), or duration drift (`--drift-pct`); `--history-dir` (archives may sit anywhere — artifact dir, mounted/shared volume), `--skip-drift`, `--require-baseline`, `--baseline-ts`; refuses stale reports (exit 2) |
 | `pulse-notify` | CI emitters — `--step-summary` appends the brief to `$GITHUB_STEP_SUMMARY`; `--pr-comment [--pr N] [--provider github|gitlab|bitbucket]` posts/updates one persistent PR/MR comment (marker-keyed, never duplicated; provider auto-detected from the origin remote) |
 
@@ -177,6 +179,25 @@ All commands accept `--outputDir / -o` flag.
 These are the complete option lists — every flag composes with every other in a single invocation (e.g. `pulse-gate --history-dir ./ci-history --max-flaky 2 --skip-drift`). Full per-flag text: `pulse-gate --help`.
 
 CI runs don't keep `history/` between jobs: fetch your archives first (downloaded CI artifact / mounted shared volume) and point the gate at them with `pulse-gate --history-dir <dir>` (or `PULSE_HISTORY_DIR` env — MCP `pulse_get_trends` honors it too). Archives must be named `trend-<epoch>.json`, directly inside that directory; with none, gate exits 2 under `--require-baseline`, else passes without newly-broken/drift checks.
+
+---
+
+## 🆕 New in 1.0.3 — prediction, quarantine, multi-provider CI, MCP streaming
+
+**Pass-rate prediction (`pulse_predict`)** — the MCP server fits a least-squares line to your archived pass rates and projects when a `passRateFloor` policy will be breached:
+
+```
+pulse_predict({ passRateFloor: 90 })
+→ "Pass rate degrading at -5.24%/run — breaches the 90.0% floor in ~1 run."
+```
+
+Honest verdicts (`improving` / `degrading` / `flat`) — a flat series never projects a breach from noise.
+
+**Quarantine workflow (`pulse-notify --quarantine`)** — lists tests that misbehaved in `--quarantine-min-runs` (default 2)+ consecutive archived runs, emits a ready-to-paste `QUARANTINED` set + an autouse fixture that skips by exact nodeid identity (parametrize-suffix aware, never over-skips `test_login` when only `test_login_admin` is quarantined), and `--fail-on-quarantine` exits 1 for CI. Track streak decay via the `pulse_quarantine_readiness` MCP tool.
+
+**Multi-provider CI emitters** — `pulse-notify --pr-comment` auto-detects GitHub, GitLab and Bitbucket from the origin remote (URL and `git@host:` SCP forms, self-hosted via `GITLAB_API_URL`/`BITBUCKET_API_URL`); comment updates are PR-scoped and marker-keyed. Both API overrides must be `https` — cleartext overrides exit 2 and the URL is never echoed (credentials can't leak through the error path). `--annotations` routes failed tests to their CODEOWNERS with repo-relative spec paths.
+
+**MCP streaming + hardening** — 14 read-only tools, five `pulse://` resources (incl. `pulse://trace/<id>` for every traced test) and SSE updates for `pulse://runs/latest` on every archive change; trace attachment sandbox rejects symlink escapes, sessions expire and are re-validated, history watcher follows `PULSE_HISTORY_DIR`.
 
 ---
 
@@ -217,6 +238,8 @@ Omit `--outputDir` to auto-detect from your `pytest.ini` / `pyproject.toml` (or 
 | `pulse_compare_runs`       | What changed vs the last run: newly broken / fixed / still broken |
 | `pulse_get_performance`    | Slowest tests & steps, total test time, retry-wasted time |
 | `pulse_get_brief`          | Ready-to-paste markdown standup brief — headline, Stability & Flakiest lines, failure summary with playbook hints, what-changed vs last run |
+| `pulse_predict`            | **New in 1.0.3** — least-squares pass-rate trend; projects when a `passRateFloor` policy is breached |
+| `pulse_quarantine_readiness` | Consecutive-run bad-streak scanner: identities misbehaving in `minRuns`+ archived runs (quarantine candidates) |
 
 ### 3. One-click prompts
 
