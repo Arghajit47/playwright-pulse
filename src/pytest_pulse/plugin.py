@@ -823,7 +823,15 @@ def _get_describe(item: pytest.Item) -> str:
 
 
 def _get_spec_file(item: pytest.Item) -> str:
-    return Path(item.fspath).name
+    """Repo-relative path (JS parity: CODEOWNERS routing and GitHub
+    annotations need the real path, not just a basename). Falls back to the
+    basename when the file sits outside the rootdir."""
+    try:
+        rel = Path(item.fspath).resolve().relative_to(Path.cwd().resolve())
+        spec = rel.as_posix()
+        return spec if spec else Path(item.fspath).name
+    except ValueError:
+        return Path(item.fspath).name
 
 
 def _get_title_path(item: pytest.Item, suite_name: str) -> str:
