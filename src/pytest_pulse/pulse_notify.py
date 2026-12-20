@@ -107,7 +107,9 @@ def _curl_json(url: str, method: str = "GET", headers: dict | None = None, body:
         # explicit JSON content-type: gitlab/bitbucket reject the curl default
         # (application/x-www-form-urlencoded) with 400 (2433)
         cmd += ["-H", "Content-Type: application/json", "--data", json.dumps(body)]
-    cmd.append(url)
+    # "--" so the URL can never be parsed as curl FLAGS (Snyk Code
+    # IndirectCommandInjection taint: remote origin → exec argv)
+    cmd += ["--", url]
     out = subprocess.run(cmd, capture_output=True, text=True, timeout=60).stdout
     return json.loads(out) if out.strip() else {}
 
@@ -478,7 +480,7 @@ def _webhook(url: str, template: str, output_dir: str | None) -> None:
     # --fail-with-body, so a 404 doesn't masquerade as a network failure.
     # 14: the URL is never echoed in any diagnostic below.
     cmd = ["curl", "-s", "-w", "\n%{http_code}", "-X", "POST",
-           "-H", "Content-Type: application/json", "--data", json.dumps(body), url]
+           "-H", "Content-Type: application/json", "--data", json.dumps(body), "--", url]
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
     except (FileNotFoundError, PermissionError) as e:
