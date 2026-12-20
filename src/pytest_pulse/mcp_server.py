@@ -1580,6 +1580,8 @@ _HISTORY_SNAPSHOT = None
 def run_http(port: int) -> None:
     global _HISTORY_SNAPSHOT
     import threading as _t
+    # snyk:ignore=py_http_insecure: loopback-only bind (127.0.0.1) — local MCP
+    # transport by design; remote exposure prevented by the bind, not TLS.
     srv = ThreadingHTTPServer(("127.0.0.1", port), _McpHttpHandler)
     # 30: loopback bind → localhost browser origins stay trusted; a future
     # non-loopback bind must set the allowlist env for any browser origin.

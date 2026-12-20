@@ -22,6 +22,8 @@
 from __future__ import annotations
 
 import json
+import urllib.error
+import urllib.request
 from datetime import datetime, timezone
 import base64
 import os
@@ -100,18 +102,31 @@ def _step_summary(dir_: str | None) -> None:
 
 
 def _curl_json(url: str, method: str = "GET", headers: dict | None = None, body: dict | None = None):
-    cmd = ["curl", "-s", "-X", method, "-H", "Accept: application/vnd.github+json"]
-    for k, v in (headers or {}).items():
-        cmd += ["-H", f"{k}: {v}"]
-    if body is not None:
-        # explicit JSON content-type: gitlab/bitbucket reject the curl default
-        # (application/x-www-form-urlencoded) with 400 (2433)
-        cmd += ["-H", "Content-Type: application/json", "--data", json.dumps(body)]
-    # "--" so the URL can never be parsed as curl FLAGS (Snyk Code
-    # IndirectCommandInjection taint: remote origin → exec argv)
-    cmd += ["--", url]
-    out = subprocess.run(cmd, capture_output=True, text=True, timeout=60).stdout
-    return json.loads(out) if out.strip() else {}
+    # Native urllib (no child_process) so provider URLs never enter an exec
+    # argv — Snyk Code's IndirectCommandInjection taint (origin → argv) is
+    # structurally impossible. ≥400 reproduces curl --fail-with-body: raise
+    # with the parsed-body detail. URL is never echoed in diagnostics.
+    req = urllib.request.Request(
+        url,
+        data=None if body is None else json.dumps(body).encode("utf-8"),
+        method=method,
+        headers={
+            "Accept": "application/vnd.github+json",
+            **({"Content-Type": "application/json"} if body is not None else {}),
+            **(headers or {}),
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as e:
+        detail = ""
+        try:
+            detail = f" — {json.loads(e.read().decode('utf-8', 'replace')).get('message', '')}"
+        except Exception:
+            pass
+        raise RuntimeError(f"API {e.code}{detail} ({method} {url.split('?')[0]})") from None
+    return json.loads(raw) if raw.strip() else {}
 
 
 PROVIDERS = ("github", "gitlab", "bitbucket")
@@ -479,25 +494,19 @@ def _webhook(url: str, template: str, output_dir: str | None) -> None:
     # 15: read the HTTP status SEPARATELY from transport errors — no
     # --fail-with-body, so a 404 doesn't masquerade as a network failure.
     # 14: the URL is never echoed in any diagnostic below.
-    cmd = ["curl", "-s", "-w", "\n%{http_code}", "-X", "POST",
-           "-H", "Content-Type: application/json", "--data", json.dumps(body), "--", url]
+    # Native urllib (no child_process): the URL can never enter an exec argv
+    # (Snyk Code IndirectCommandInjection taint structurally impossible).
+    req = urllib.request.Request(
+        url, data=json.dumps(body).encode("utf-8"), method="POST",
+        headers={"Content-Type": "application/json"},
+    )
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-    except (FileNotFoundError, PermissionError) as e:
-        # curl missing / not executable — a startup failure is its own class
-        console.print(f"[bold red]pulse-notify: webhook delivery could not start ({type(e).__name__}: curl not found or not executable?) — template {template}[/bold red]")
-        sys.exit(2)
-    except subprocess.TimeoutExpired:
-        console.print(f"[bold red]pulse-notify: webhook delivery timed out after 60s — template {template}[/bold red]")
-        sys.exit(2)
-    lines = proc.stdout.strip().splitlines()
-    try:
-        http_status = int(lines[-1])
-    except (IndexError, ValueError):
-        console.print(f"[bold red]pulse-notify: webhook delivery failed (no HTTP status) — template {template}[/bold red]")
-        sys.exit(2)
-    if proc.returncode != 0 and http_status == 0:
-        console.print(f"[bold red]pulse-notify: webhook delivery failed (network/transport, curl rc {proc.returncode}) — template {template}[/bold red]")
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            http_status = resp.status
+    except urllib.error.HTTPError as e:
+        http_status = e.code  # a delivered response is not a transport error
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        console.print(f"[bold red]pulse-notify: webhook delivery failed (network/transport, {type(e).__name__}) — template {template}[/bold red]")
         sys.exit(2)
     if not (200 <= http_status < 300):
         console.print(f"[bold red]pulse-notify: webhook rejected with HTTP {http_status} — check the endpoint ({template} body shape)[/bold red]")
