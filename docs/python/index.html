@@ -155,10 +155,14 @@
           CI emitters, and deeper failure intelligence, all reusing the run
           history Pulse already archives. Coming in
           <a href="mcp.html">1.0.3</a> (on the dev branch, not yet on PyPI):
-          the MCP server gains <code>pulse_predict</code> (pass-rate trend
-          projection), <code>pulse_quarantine_readiness</code>, and five
-          <code>pulse://</code> resources streamed to agents over SSE; the
-          CLI gains PNG trend export.
+          the MCP server reaches 14 read-only tools —
+          <code>pulse_predict</code> (pass-rate trend projection),
+          <code>pulse_quarantine_readiness</code> — plus
+          <code>pulse://</code> resources streamed to agents over SSE,
+          streamable-HTTP transport and MCP hardening; the CLI gains PNG
+          trend export; multi-provider PR comments gain https-only API
+          overrides; and <code>pulse-publish</code> is removed (publishing
+          stays a consumer concern, matching JS 0.3.7).
         </p>
         <ul>
           <li>

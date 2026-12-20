@@ -138,6 +138,24 @@
             <code>pulse://trace/&lt;id&gt;</code>) over an SSE watcher that follows
             <code>PULSE_HISTORY_DIR</code>; and PNG trend export (JS parity: JS keeps
             CSV/JSON only by design).</li>
+          <li><strong>1.0.3 parity wave (dev branch)</strong> — ported from the JS report's
+            review rounds: MCP hardening (trace-attachment symlink sandbox, session ids
+            validated after an expiry sweep, loopback origin auto-trust, last-archive
+            deletion pushes an empty-snapshot SSE notification); <code>notify</code> —
+            remote host parsed from both URL and <code>git@host:</code> SCP forms
+            (lookalike paths rejected), unknown origin exits 2 with hostname-only
+            diagnostics, <code>GITLAB_API_URL</code>/<code>BITBUCKET_API_URL</code>
+            must be <code>https</code> (cleartext overrides exit 2, URL never echoed),
+            Bitbucket comment updates PR-scoped, curl sends
+            <code>Content-Type: application/json</code>; gate — policy operands cast
+            safely (config errors, not tracebacks); <code>merge</code> —
+            <code>run.branch</code> preserved through xdist/sequential/shard merges;
+            CSV export neutralizes formula-injection cells; spec paths are
+            repo-relative for CODEOWNERS routing and annotations.</li>
+          <li><strong>Removed in 1.0.3</strong>: <code>pulse-publish</code> (the
+            gh-pages/S3 report hoster) — publishing is a consumer concern; use
+            gh-pages or S3 from your own pipeline. JS removed the same feature in
+            0.3.7; parity holds.</li>
         </ul>
         <h2>Version 1.0.1</h2>
         <ul>
