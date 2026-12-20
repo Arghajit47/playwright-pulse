@@ -43,34 +43,56 @@ function argValue(flag) {
 }
 const has = (f) => args.includes(f);
 
-/** Shell out to curl so TLS handling matches the host keychain behavior. */
-function curlJson(url, opts = {}) {
-  const cmd = ["curl", "-s", "--fail-with-body", "-w", "\n%{http_code}", "-X", opts.method || "GET", ...["-H", "Accept: application/vnd.github+json"]];
-  for (const [k, v] of Object.entries(opts.headers || {})) cmd.push("-H", `${k}: ${v}`);
-  if (opts.body) {
-    // GitLab/Bitbucket PUT/POST bodies are JSON: curl's --data alone declares
-    // form-urlencoded, which both providers reject (2431).
-    cmd.push("-H", "Content-Type: application/json", "--data", JSON.stringify(opts.body));
-  }
-  // URL last; "--" stops it being parsed as curl FLAGS even if a remote
-  // origin (or a malicious --pr/--provider flow) starts with "-".
-  cmd.push("--", url);
-  // "execFileSync" throws on nonzero curl exit — its message contains the FULL
-  // command line including the Authorization header. Redact before surfacing.
-  let out;
+/** URL for diagnostics: scheme+host+path only — no query string (may carry
+ * a token) and no userinfo (may carry user:pass). Never log the raw URL. */
+function urlForDiag(url) {
   try {
-    out = execFileSync(cmd[0], cmd.slice(1), { encoding: "utf-8", maxBuffer: 64 * 1024 * 1024, timeout: 60000 });
-  } catch (e) {
-    throw new Error(`curl ${opts.method || "GET"} ${url} failed: ${String(e.status ?? e.message).slice(0, 200)}`);
+    const u = new URL(url);
+    u.username = "";
+    u.password = "";
+    u.search = "";
+    return String(u);
+  } catch {
+    return "(unparsable URL)";
   }
-  const sep = out.lastIndexOf("\n");
-  const body = sep >= 0 ? out.slice(0, sep) : out;
-  const status = parseInt(sep >= 0 ? out.slice(sep + 1) : "0", 10);
+}
+
+/** Outbound JSON request via native fetch (Node ≥18) so provider URLs never
+ * touch a child-process argv — Snyk Code's IndirectCommandInjection taint
+ * (CLI arg → execFileSync) is structurally impossible here. Timeout honored
+ * with an AbortController; ≥400 reproduces curl --fail-with-body semantics
+ * (throw with parsed-body detail); the URL is never echoed in diagnostics. */
+async function curlJson(url, opts = {}) {
+  let res;
+  try {
+    res = await fetch(url, {
+      method: opts.method || "GET",
+      headers: {
+        Accept: "application/vnd.github+json",
+        // JSON.stringify above sends a body as text/plain by default; the
+        // three providers require application/json for write calls (GitLab
+        // 400s otherwise). Bodyless GETs stay undeclared.
+        ...(opts.body !== undefined ? { "Content-Type": "application/json" } : {}),
+        ...(opts.headers || {}),
+      },
+      body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
+      // redirect:"error" — curl never followed redirects; follow one would
+      // re-POST (or GET) the payload at a redirected origin AND forward the
+      // provider token headers there. Fail loudly instead.
+      redirect: "error",
+      signal: AbortSignal.timeout(60_000),
+    });
+  } catch (e) {
+    // TimeoutError = AbortSignal.timeout; TypeError("unexpected redirect") =
+    // redirect:"error"; others = network/TLS.
+    throw new Error(`${opts.method || "GET"} ${urlForDiag(url)} failed: ${e?.name || "network error"}`);
+  }
+  const text = await res.text();
   let parsed = {};
-  try { parsed = body ? JSON.parse(body) : {}; } catch { parsed = { _raw: body.slice(0, 200) }; }
-  if (status >= 400) {
+  try { parsed = text ? JSON.parse(text) : {}; } catch { parsed = { _raw: text.slice(0, 200) }; }
+  if (!res.ok) {
     const detail = parsed?.message ? ` — ${parsed.message}` : "";
-    throw new Error(`GitHub API ${status}${detail} (${opts.method || "GET"} ${url.split("?")[0]})`);
+    throw new Error(`API ${res.status}${detail} (${opts.method || "GET"} ${urlForDiag(url)})`);
   }
   return parsed;
 }
@@ -378,26 +400,28 @@ async function doWebhook(dir) {
   }
   const text = await briefTextForCli(dir);
   const body = webhookBody(template, text);
-  // Same hardened outbound as the GH emitter: status captured, body inspected,
-  // failure messages NEVER echo the URL (may itself contain a secret token).
-  const { execFileSync } = await import("child_process");
-  let stdout;
+  // Native fetch outbound (no child_process → no argv taint): status captured,
+  // body inspected, failure messages NEVER echo the URL (may hold a token).
+  let res;
   try {
-    stdout = execFileSync("curl", ["-s", "--fail-with-body", "-w", "\n%{http_code}", "-X", "POST", ...["-H", "Content-Type: application/json"], "--data", JSON.stringify(body), "--", url], { encoding: "utf-8", timeout: 30000, stdio: ["ignore", "pipe", "pipe"] });
+    res = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      // redirect:"error" — curl never followed redirects; a 302→login-page
+      // follow would report false success without delivering. Fail loudly.
+      redirect: "error",
+      signal: AbortSignal.timeout(30_000),
+    });
   } catch (e) {
-    // curl nonzero (network/TLS/--fail-with-body body included in stdout)
-    const out = (e.stdout || "").trim();
-    const status = out.split("\n").pop();
-    console.error(chalk.red(`pulse-notify: webhook delivery failed (${e.status ?? "network"}${status && status !== String(e.status) ? `, HTTP ${status}` : ""})`));
+    console.error(chalk.red(`pulse-notify: webhook delivery failed (${e?.name || "network error"})`));
     process.exit(2);
   }
-  const lines = stdout.trim().split("\n");
-  const httpStatus = parseInt(lines.pop(), 10);
-  if (httpStatus < 200 || httpStatus >= 300) {
-    console.error(chalk.red(`pulse-notify: webhook rejected with HTTP ${httpStatus} — check the endpoint (${template} body shape)`));
+  if (!res.ok) {
+    console.error(chalk.red(`pulse-notify: webhook rejected with HTTP ${res.status} — check the endpoint (${template} body shape)`));
     process.exit(2);
   }
-  console.log(chalk.green(`pulse-notify: brief delivered via webhook (${template}) — HTTP ${httpStatus}`));
+  console.log(chalk.green(`pulse-notify: brief delivered via webhook (${template}) — HTTP ${res.status}`));
 }
 
 async function doStepSummary(dir) {
@@ -467,21 +491,21 @@ async function doPrComment(dir) {
     const comments = [];
     let page = 1;
     for (;;) {
-      const res = curlJson(`${api}/pullrequests/${pr}/comments?pagelen=50&page=${page}`, { headers });
+      const res = await curlJson(`${api}/pullrequests/${pr}/comments?pagelen=50&page=${page}`, { headers });
       comments.push(...(res.values || []));
       if (!res.next) break;
       page++;
     }
     const hit = comments.find((c) => (c.content?.raw || "").trim().startsWith(marker));
     if (hit) {
-      const cur = curlJson(`${api}/pullrequests/${pr}`, { headers });
-      curlJson(`${api}/pullrequests/${pr}/comments/${hit.id}`, {
+      const cur = await curlJson(`${api}/pullrequests/${pr}`, { headers });
+      await curlJson(`${api}/pullrequests/${pr}/comments/${hit.id}`, {
         method: "PUT", headers,
         body: { content: { raw: body }, version: cur.version },
       });
       console.log(chalk.green(`pulse-notify: updated Bitbucket PR #${pr} comment ${hit.id}`));
     } else {
-      const created = curlJson(`${api}/pullrequests/${pr}/comments`, { method: "POST", headers, body: { content: { raw: body } } });
+      const created = await curlJson(`${api}/pullrequests/${pr}/comments`, { method: "POST", headers, body: { content: { raw: body } } });
       console.log(chalk.green(`pulse-notify: created Bitbucket PR #${pr} comment ${created.id || "(ok)"}`));
     }
     return;
@@ -492,7 +516,7 @@ async function doPrComment(dir) {
     let notes = [];
     let page = 1;
     for (;;) {
-      const res = curlJson(`${api}/merge_requests/${pr}/notes?per_page=100&page=${page}`, { headers });
+      const res = await curlJson(`${api}/merge_requests/${pr}/notes?per_page=100&page=${page}`, { headers });
       const arr = Array.isArray(res) ? res : res.body || [];
       notes.push(...arr);
       if (!Array.isArray(arr) || arr.length < 100) break;
@@ -500,10 +524,10 @@ async function doPrComment(dir) {
     }
     const hit = notes.find((n) => (n.body || "").trim().startsWith(marker));
     if (hit) {
-      curlJson(`${api}/merge_requests/${pr}/notes/${hit.id}`, { method: "PUT", headers, body: { body } });
+      await curlJson(`${api}/merge_requests/${pr}/notes/${hit.id}`, { method: "PUT", headers, body: { body } });
       console.log(chalk.green(`pulse-notify: updated GitLab MR !${pr} note ${hit.id}`));
     } else {
-      const created = curlJson(`${api}/merge_requests/${pr}/notes`, { method: "POST", headers, body: { body } });
+      const created = await curlJson(`${api}/merge_requests/${pr}/notes`, { method: "POST", headers, body: { body } });
       console.log(chalk.green(`pulse-notify: created GitLab MR !${pr} note ${created.id || "(ok)"}`));
     }
     return;
@@ -517,7 +541,7 @@ async function doPrComment(dir) {
     // Marker comments can sit beyond the first 100-comment page — page through
     // (100/page, ordered oldest-newest; a very old Pulse comment needs page 2+).
     for (let page = 1; page <= 10; page++) {
-      const batch = curlJson(`${api}/issues/${pr}/comments?per_page=100&page=${page}`, { headers });
+      const batch = await curlJson(`${api}/issues/${pr}/comments?per_page=100&page=${page}`, { headers });
       if (!Array.isArray(batch) || batch.length === 0) return undefined;
       const hit = batch.find((c) => c.body?.trim().startsWith(marker));
       if (hit) return hit;
@@ -526,10 +550,10 @@ async function doPrComment(dir) {
     return undefined;
   })();
   if (existing) {
-    curlJson(`${api}/issues/comments/${existing.id}`, { method: "PATCH", headers, body: { body } });
+    await curlJson(`${api}/issues/comments/${existing.id}`, { method: "PATCH", headers, body: { body } });
     console.log(chalk.green(`pulse-notify: updated PR #${pr} comment ${existing.id}`));
   } else {
-    const created = curlJson(`${api}/issues/${pr}/comments`, { method: "POST", headers, body: { body } });
+    const created = await curlJson(`${api}/issues/${pr}/comments`, { method: "POST", headers, body: { body } });
     console.log(chalk.green(`pulse-notify: created PR #${pr} comment ${created.id || "(ok)"}`));
   }
 }

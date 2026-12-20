@@ -1,0 +1,19 @@
+# Snyk policy — Open Source (package.json) only.
+# IMPORTANT: the `ignore:` block in a .snyk policy applies to Snyk Open Source,
+# Container and IaC findings — NOT to Snyk Code (SAST). Snyk Code findings are
+# suppressed with per-site inline `snyk:ignore=<rule-id>` comments instead;
+# the Code-finding rationale lives at the finding site (see
+# scripts/pulse-mcp-server.mjs, startHttpServer) — loopback-only bind,
+# local MCP transport by design.
+#
+# Open Source: node-fetch@3.3.2 SNYK-JS-NODEFETCH-23982455 (low, CVSS 2.3,
+# disclosed 2026-12-07) has NO fix upstream (node-fetch#1863). Tracked for
+# removal at the next dependency refresh; the affected surface (URL string
+# comparison) is not security-relevant for this tool's fixed provider
+# hostnames.
+version: v1.25.0
+ignore:
+  "SNYK-JS-NODEFETCH-23982455":
+    - "*":
+        reason: "Upstream: no fix available (node-fetch#1863); low/CVSS 2.3; fixed provider hostlist only; tracked for removal at next dep refresh"
+        expires: "2027-06-30T00:00:00.000Z"
