@@ -52,7 +52,9 @@ function curlJson(url, opts = {}) {
     // form-urlencoded, which both providers reject (2431).
     cmd.push("-H", "Content-Type: application/json", "--data", JSON.stringify(opts.body));
   }
-  cmd.push(url);
+  // URL last; "--" stops it being parsed as curl FLAGS even if a remote
+  // origin (or a malicious --pr/--provider flow) starts with "-".
+  cmd.push("--", url);
   // "execFileSync" throws on nonzero curl exit — its message contains the FULL
   // command line including the Authorization header. Redact before surfacing.
   let out;
@@ -381,7 +383,7 @@ async function doWebhook(dir) {
   const { execFileSync } = await import("child_process");
   let stdout;
   try {
-    stdout = execFileSync("curl", ["-s", "--fail-with-body", "-w", "\n%{http_code}", "-X", "POST", ...["-H", "Content-Type: application/json"], "--data", JSON.stringify(body), url], { encoding: "utf-8", timeout: 30000, stdio: ["ignore", "pipe", "pipe"] });
+    stdout = execFileSync("curl", ["-s", "--fail-with-body", "-w", "\n%{http_code}", "-X", "POST", ...["-H", "Content-Type: application/json"], "--data", JSON.stringify(body), "--", url], { encoding: "utf-8", timeout: 30000, stdio: ["ignore", "pipe", "pipe"] });
   } catch (e) {
     // curl nonzero (network/TLS/--fail-with-body body included in stdout)
     const out = (e.stdout || "").trim();
