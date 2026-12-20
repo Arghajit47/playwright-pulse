@@ -101,6 +101,24 @@ def _step_summary(dir_: str | None) -> None:
     console.print("[green]pulse-notify: brief appended to $GITHUB_STEP_SUMMARY[/green]")
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Reject redirects like curl: following one would re-send the payload
+    (and provider token headers) to the redirect target. The default
+    handler forwards custom headers across origins; fail loudly instead."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        raise urllib.error.HTTPError(
+            req.full_url, code, "redirect not allowed (token-bearing request)",
+            headers, fp,
+        )
+
+
+def _url_for_diag(url: str) -> str:
+    """Scheme+host+path only — no query (may carry a token), no userinfo."""
+    p = urlparse(url)
+    return f"{p.scheme}://{p.netloc.split('@')[-1]}{p.path}"
+
+
 def _curl_json(url: str, method: str = "GET", headers: dict | None = None, body: dict | None = None):
     # Native urllib (no child_process) so provider URLs never enter an exec
     # argv — Snyk Code's IndirectCommandInjection taint (origin → argv) is
@@ -116,8 +134,9 @@ def _curl_json(url: str, method: str = "GET", headers: dict | None = None, body:
             **(headers or {}),
         },
     )
+    opener = urllib.request.build_opener(_NoRedirect)
     try:
-        with urllib.request.urlopen(req, timeout=60) as resp:
+        with opener.open(req, timeout=60) as resp:
             raw = resp.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
         detail = ""
@@ -125,7 +144,7 @@ def _curl_json(url: str, method: str = "GET", headers: dict | None = None, body:
             detail = f" — {json.loads(e.read().decode('utf-8', 'replace')).get('message', '')}"
         except Exception:
             pass
-        raise RuntimeError(f"API {e.code}{detail} ({method} {url.split('?')[0]})") from None
+        raise RuntimeError(f"API {e.code}{detail} ({method} {_url_for_diag(url)})") from None
     return json.loads(raw) if raw.strip() else {}
 
 
@@ -501,10 +520,13 @@ def _webhook(url: str, template: str, output_dir: str | None) -> None:
         headers={"Content-Type": "application/json"},
     )
     try:
-        with urllib.request.urlopen(req, timeout=60) as resp:
+        opener = urllib.request.build_opener(_NoRedirect)
+        with opener.open(req, timeout=60) as resp:
             http_status = resp.status
     except urllib.error.HTTPError as e:
-        http_status = e.code  # a delivered response is not a transport error
+        # A redirect refusal lands here via _NoRedirect — a delivered
+        # response is not a transport error, so report its status plainly.
+        http_status = e.code  # noqa: SIM105 — status is handled below
     except (urllib.error.URLError, TimeoutError, OSError) as e:
         console.print(f"[bold red]pulse-notify: webhook delivery failed (network/transport, {type(e).__name__}) — template {template}[/bold red]")
         sys.exit(2)

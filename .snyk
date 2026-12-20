@@ -1,31 +1,15 @@
-# Snyk policy for the pytest-pulse-report (Python) source tree.
-# Every ignored rule is by-design for a LOCAL CLI tool; full rationale inline.
+# Snyk policy — Python (pytest-pulse-report).
+# No Open Source dependencies with advisories are pinned in pyproject.toml.
 #
-# python/PT (Path Traversal, NOTE): all flagged sites read the
-#   operator-specified report/history path (--pulse-report, --output-dir,
-#   PULSE_HISTORY_DIR / PULSE_REPORT_DIR env). Reading an absolute path the
-#   operator typed IS the feature. These CLIs run in CI sandboxes or dev
-#   shells — no web context, no sessions, no untrusted input source; the
-#   attacker-controlled-filename scenario Snyk models cannot occur.
-#
-# python/Ssrf (NOTE, pulse_notify urllib emitters): the URL is composed ONLY
-#   from a fixed provider hostlist (api.github.com / gitlab.com /
-#   bitbucket.org or an operator-set https:// API-URL override) plus numeric
-#   PR ids — `--pr` is validated numeric and the scheme/host are pinned
-#   (https-only guard added in 1.0.3). There is no user-controllable host,
-#   so the SSRF target-shifting class does not apply.
-#
-# python/HttpResponseSplitting (NOTE, mcp_server HTTP transport): header
-#   values written come from the session id (validated [a-zA-Z0-9_-] only)
-#   and status text — no \r\n injection is possible; loopback-only bind.
+# The `ignore:` block in a .snyk policy applies to Snyk Open Source, Container
+# and IaC findings — NOT to Snyk Code (SAST). Snyk Code findings are
+# suppressed with per-site inline `snyk:ignore=<rule-id>` comments instead;
+# the Code-finding rationales live at the finding sites, e.g.:
+#   src/pytest_pulse/mcp_server.py — run_http(): loopback-only bind
+#   (127.0.0.1), local MCP transport by design
+#   src/pytest_pulse/pulse_notify.py — URL host pinned to the provider
+#   allowlist (https-only guards), numeric PR ids, no user-controlled host;
+#   report paths are operator-specified by design (CLI has no untrusted
+#   input source).
 version: v1.25.0
-ignore:
-  "python/PT/test":
-    - "src/pytest_pulse/*":
-        reason: "CLI reads operator-specified report/history paths by design; no untrusted input source"
-  "python/Ssrf/test":
-    - "src/pytest_pulse/pulse_notify.py":
-        reason: "URL host pinned to provider allowlist (https-only guards); numeric PR id; no user-controlled host"
-  "python/HttpResponseSplitting/test":
-    - "src/pytest_pulse/mcp_server.py":
-        reason: "Header values are sanitized session ids (charset-validated); no CR/LF injection possible; loopback bind"
+ignore: {}
