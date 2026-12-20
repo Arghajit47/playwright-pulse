@@ -1,0 +1,21 @@
+# Snyk policy: suppress Snyk Code findings that are by-design for this codebase.
+# Rationale summary (one per rule, applies to every path below):
+#
+# py/path-traversal (NOTE level): every flagged site is a CLI tool reading the
+#   operator-specified report/config path (--pulse-report, --output-dir,
+#   PULSE_REPORT_DIR...). "Traversal" of an absolute path the operator asked
+#   for IS the feature; these CLIs run in CI sandboxes with no web context and
+#   no untrusted input source.
+#
+# py/http_insecure: the MCP streamable-HTTP listener binds 127.0.0.1
+#   exclusively (loopback); traffic never leaves the machine, and local MCP
+#   clients speak plain http by design. The inline comment at the call site
+#   carries the same rationale (belt and braces: policy + per-site comment).
+version: v1.25.0
+ignore:
+  "py/http_insecure":
+    - "src/pytest_pulse/mcp_server.py":
+        reason: "Loopback-only bind 127.0.0.1; local MCP transport by design"
+  "py/path-traversal":
+    - "src/pytest_pulse/*":
+        reason: "CLI reads operator-specified report paths by design; no untrusted input source"
