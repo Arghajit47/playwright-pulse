@@ -36,7 +36,10 @@ export interface TestRun {
   passed: number;
   failed: number;
   skipped: number;
+  flaky?: number;
   duration: number;
+  environment?: unknown;
+  branch?: string;
 }
 export interface TrendDataPoint {
   date: string;

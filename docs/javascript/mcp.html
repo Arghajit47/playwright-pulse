@@ -6,7 +6,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="title" content="MCP Server (AI Agents) | Playwright-Pulse (JS/TS)">
   <meta name="description"
-    content="Wire AI agents (Cursor, Claude, VS Code, Hermes) into your Playwright-Pulse reports with the built-in MCP server — 12 read-only tools covering summaries, failure triage, trace inspection, trends and performance.">
+    content="Wire AI agents (Cursor, Claude, VS Code, Hermes) into your Playwright-Pulse reports with the built-in MCP server — 13 read-only tools covering summaries, failure triage, trace inspection, trends, pass-rate prediction and performance.">
   <meta name="keywords"
     content="Playwright, MCP, Model Context Protocol, AI Agents, Cursor, Claude, VS Code, Test Reporting, JavaScript, TypeScript, Playwright-Pulse">
   <meta name="author" content="Arghajit Singha">
@@ -15,13 +15,13 @@
   <meta property="og:url" content="https://arghajit47.github.io/playwright-pulse/javascript/mcp.html">
   <meta property="og:title" content="MCP Server (AI Agents) | Playwright-Pulse (JS/TS)">
   <meta property="og:description"
-    content="Wire AI agents into your Playwright-Pulse reports with the built-in MCP server — 12 read-only tools covering summaries, failure triage, trace inspection, trends and performance.">
+    content="Wire AI agents into your Playwright-Pulse reports with the built-in MCP server — 13 read-only tools covering summaries, failure triage, trace inspection, trends, pass-rate prediction and performance.">
   <meta property="og:image" content="https://arghajit47.github.io/playwright-pulse/asset/FullLogo.png">
   <meta name="twitter:card" content="website">
   <meta name="twitter:url" content="https://arghajit47.github.io/playwright-pulse/javascript/mcp.html">
   <meta name="twitter:title" content="MCP Server (AI Agents) | Playwright-Pulse (JS/TS)">
   <meta name="twitter:description"
-    content="Wire AI agents into your Playwright-Pulse reports with the built-in MCP server — 12 read-only tools covering summaries, failure triage, trace inspection, trends and performance.">
+    content="Wire AI agents into your Playwright-Pulse reports with the built-in MCP server — 13 read-only tools covering summaries, failure triage, trace inspection, trends, pass-rate prediction and performance.">
   <meta name="twitter:image" content="https://arghajit47.github.io/playwright-pulse/asset/FullLogo.png">
   <title>MCP Server (AI Agents) | Playwright-Pulse (JS/TS)</title>
   <link rel="icon" href="../asset/logo.png" type="image/png" sizes="32x32" />
@@ -180,6 +180,12 @@
               <td><code>pulse_get_brief</code></td>
               <td>Ready-to-paste markdown standup brief of the run, for Slack/email</td>
             </tr>
+            <tr>
+              <td><code>pulse_predict</code></td>
+              <td>Least-squares pass-rate projection over the trend window: improving/degrading/flat verdict,
+                projection for the next runs, and a breach-in-N estimate when a <code>passRateFloor</code>
+                policy is set</td>
+            </tr>
           </tbody>
         </table>
 
@@ -201,6 +207,14 @@
         <p>The server is <strong>read-only</strong>, reads the report fresh on every call (picks up CI re-runs), and
           sandboxes all file access to the report directory. Large screenshots are auto-compressed before being
           returned as image content blocks.</p>
+        <p>It also exposes <strong>MCP resources</strong> (readable via <code>resources/read</code>):
+          <code>pulse://summary/latest</code>, <code>pulse://runs/latest</code>,
+          <code>pulse://trends/recent</code>, <code>pulse://report/current</code>, and
+          <code>pulse://trace/&lt;id&gt;</code> for the same data without a tool call.</p>
+        <p>New in 0.3.7: hardened request handling — attachment paths can't escape the sandbox through symlink
+          chains, expired sessions are swept before request validation (framed 404s), loopback binds trust
+          <code>localhost</code> browser origins (port stripped), and the history watcher follows
+          <code>PULSE_HISTORY_DIR</code> exactly like reads.</p>
       </section>
     </main>
     <script src="script.js"></script>

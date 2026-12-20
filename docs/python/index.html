@@ -147,6 +147,58 @@
         </ul>
       </section>
 
+      <section id="whats-new">
+        <h2>🆕 What's New</h2>
+        <p>
+          The <a href="reference.html">1.0.2</a> release turns Pulse from a
+          report you read into a pipeline you can enforce — a quality gate,
+          CI emitters, and deeper failure intelligence, all reusing the run
+          history Pulse already archives. Coming in
+          <a href="mcp.html">1.0.3</a> (on the dev branch, not yet on PyPI):
+          the MCP server reaches 14 read-only tools —
+          <code>pulse_predict</code> (pass-rate trend projection),
+          <code>pulse_quarantine_readiness</code> — plus
+          <code>pulse://</code> resources streamed to agents over SSE,
+          streamable-HTTP transport and MCP hardening; the CLI gains PNG
+          trend export; multi-provider PR comments gain https-only API
+          overrides; and <code>pulse-publish</code> is removed (publishing
+          stays a consumer concern, matching JS 0.3.7).
+        </p>
+        <ul>
+          <li>
+            <strong>CI Quality Gate (<code>pulse-gate</code>):</strong>
+            Blocks the workflow (exit 1) when a test is newly broken vs the
+            baseline archive, flaky tests exceed <code>--max-flaky</code>, or
+            a test runs <code>--drift-pct%</code> slower than its recent
+            median. Misconfiguration exits 2 so CI distinguishes "policy
+            failed" from "setup broken"; <code>--history-dir</code> reads
+            baselines fetched in ephemeral CI runners.
+          </li>
+          <li>
+            <strong>CI Emitters (<code>pulse-notify</code>):</strong>
+            <code>--step-summary</code> appends the run brief to
+            <code>$GITHUB_STEP_SUMMARY</code>; <code>--pr-comment</code>
+            posts — and updates, never duplicates — the marker-tagged PR/MR
+            comment on GitHub, GitLab and Bitbucket (provider auto-detected
+            from the origin remote).
+          </li>
+          <li>
+            <strong>Trends analytics:</strong>
+            <code>pulse_get_trends</code> returns a window
+            <code>stabilityScore</code> (0–100), per-test
+            <code>flakeRatePercent</code> (the Pareto list of your least
+            trustworthy tests), and a cumulative <code>failureLedger</code>.
+          </li>
+          <li>
+            <strong>Failure Playbook:</strong> failure groups carry a
+            <code>playbookHint</code> mapping the failure signature (timeout,
+            locator, network, assertion…) to a remediation strategy — the
+            same hints render in the run brief, so fixer and reviewer start
+            with a strategy, not a raw stack trace.
+          </li>
+        </ul>
+      </section>
+
       <section id="installation">
         <h2>Installation</h2>
         <pre><code class="language-bash"># Using pip
