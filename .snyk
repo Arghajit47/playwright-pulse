@@ -1,21 +1,31 @@
-# Snyk policy: suppress Snyk Code findings that are by-design for this codebase.
-# Rationale summary (one per rule, applies to every path below):
+# Snyk policy for the pytest-pulse-report (Python) source tree.
+# Every ignored rule is by-design for a LOCAL CLI tool; full rationale inline.
 #
-# py/path-traversal (NOTE level): every flagged site is a CLI tool reading the
-#   operator-specified report/config path (--pulse-report, --output-dir,
-#   PULSE_REPORT_DIR...). "Traversal" of an absolute path the operator asked
-#   for IS the feature; these CLIs run in CI sandboxes with no web context and
-#   no untrusted input source.
+# python/PT (Path Traversal, NOTE): all flagged sites read the
+#   operator-specified report/history path (--pulse-report, --output-dir,
+#   PULSE_HISTORY_DIR / PULSE_REPORT_DIR env). Reading an absolute path the
+#   operator typed IS the feature. These CLIs run in CI sandboxes or dev
+#   shells — no web context, no sessions, no untrusted input source; the
+#   attacker-controlled-filename scenario Snyk models cannot occur.
 #
-# py/http_insecure: the MCP streamable-HTTP listener binds 127.0.0.1
-#   exclusively (loopback); traffic never leaves the machine, and local MCP
-#   clients speak plain http by design. The inline comment at the call site
-#   carries the same rationale (belt and braces: policy + per-site comment).
+# python/Ssrf (NOTE, pulse_notify urllib emitters): the URL is composed ONLY
+#   from a fixed provider hostlist (api.github.com / gitlab.com /
+#   bitbucket.org or an operator-set https:// API-URL override) plus numeric
+#   PR ids — `--pr` is validated numeric and the scheme/host are pinned
+#   (https-only guard added in 1.0.3). There is no user-controllable host,
+#   so the SSRF target-shifting class does not apply.
+#
+# python/HttpResponseSplitting (NOTE, mcp_server HTTP transport): header
+#   values written come from the session id (validated [a-zA-Z0-9_-] only)
+#   and status text — no \r\n injection is possible; loopback-only bind.
 version: v1.25.0
 ignore:
-  "py/http_insecure":
-    - "src/pytest_pulse/mcp_server.py":
-        reason: "Loopback-only bind 127.0.0.1; local MCP transport by design"
-  "py/path-traversal":
+  "python/PT/test":
     - "src/pytest_pulse/*":
-        reason: "CLI reads operator-specified report paths by design; no untrusted input source"
+        reason: "CLI reads operator-specified report/history paths by design; no untrusted input source"
+  "python/Ssrf/test":
+    - "src/pytest_pulse/pulse_notify.py":
+        reason: "URL host pinned to provider allowlist (https-only guards); numeric PR id; no user-controlled host"
+  "python/HttpResponseSplitting/test":
+    - "src/pytest_pulse/mcp_server.py":
+        reason: "Header values are sanitized session ids (charset-validated); no CR/LF injection possible; loopback bind"
