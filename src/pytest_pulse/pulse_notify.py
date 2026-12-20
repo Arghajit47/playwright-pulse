@@ -22,12 +22,14 @@
 from __future__ import annotations
 
 import json
+from datetime import datetime, timezone
 import base64
 import os
 import re
 import subprocess
 import sys
 from pathlib import Path
+from urllib.parse import urlparse
 
 from rich.console import Console
 
@@ -54,9 +56,30 @@ def _parse_args(argv: list[str] | None) -> dict[str, str | bool]:
                 return args[i + 1]
         return None
 
+    # --annotations/--quarantine are explicit modes: flag presence clears any
+    # ambient PULSE_WEBHOOK_URL (an empty env value must not hijack them).
+    # 37: a bare --webhook-url (missing operand) is a config error — the env
+    # fallback must NOT silently take over when the flag is present.
+    has_webhook_flag = "--webhook-url" in args
+    webhook_url = arg_value("--webhook-url") or os.environ.get("PULSE_WEBHOOK_URL") or ""
+    if "--annotations" in args or "--quarantine" in args:
+        webhook_url = ""
+    # 38: ambient PULSE_WEBHOOK_URL must not hijack explicit local modes —
+    # --step-summary / --pr-comment write their OWN channel; webhook goes out
+    # only when --webhook-url was passed (or no explicit mode was requested).
+    explicit_local_mode = ("--step-summary" in args or "--pr-comment" in args) and not has_webhook_flag
+    if explicit_local_mode:
+        webhook_url = ""
     return {
         "step_summary": "--step-summary" in args,
         "pr_comment": "--pr-comment" in args,
+        "webhook_flag_bare": has_webhook_flag and arg_value("--webhook-url") is None,
+        "quarantine": "--quarantine" in args,
+        "annotations": "--annotations" in args,
+        "quarantine_min_runs": arg_value("--quarantine-min-runs") or os.environ.get("PULSE_QUARANTINE_MIN_RUNS") or "2",
+        "fail_on_quarantine": "--fail-on-quarantine" in args,
+        "webhook_url": webhook_url,
+        "webhook_template": arg_value("--webhook-template") or os.environ.get("PULSE_WEBHOOK_TEMPLATE") or "json",
         "pr": arg_value("--pr"),
         "outputdir": arg_value("--outputDir") or arg_value("-o"),
         "marker": arg_value("--marker") or MARKER_DEFAULT,
@@ -81,8 +104,12 @@ def _curl_json(url: str, method: str = "GET", headers: dict | None = None, body:
     for k, v in (headers or {}).items():
         cmd += ["-H", f"{k}: {v}"]
     if body is not None:
-        cmd += ["--data", json.dumps(body)]
-    cmd.append(url)
+        # explicit JSON content-type: gitlab/bitbucket reject the curl default
+        # (application/x-www-form-urlencoded) with 400 (2433)
+        cmd += ["-H", "Content-Type: application/json", "--data", json.dumps(body)]
+    # "--" so the URL can never be parsed as curl FLAGS (Snyk Code
+    # IndirectCommandInjection taint: remote origin → exec argv)
+    cmd += ["--", url]
     out = subprocess.run(cmd, capture_output=True, text=True, timeout=60).stdout
     return json.loads(out) if out.strip() else {}
 
@@ -97,13 +124,30 @@ def _remote_url() -> str:
     ).stdout.strip()
 
 
+def _remote_host(url: str) -> str | None:
+    """Parse the HOST out of both URL-style and SCP-style remotes — substring
+    matching misroutes lookalike paths (code.example/github.com/...) (2428)."""
+    try:
+        if re.match(r"^[a-z][a-z0-9+.-]*://", url, re.I):
+            return (urlparse(url).hostname or "").lower()
+        m = re.match(r"^[^@]+@([^:/]+):", url)  # git@host:path SCP form
+        return m.group(1).lower() if m else None
+    except Exception:
+        return None
+
+
 def _detect_provider() -> str | None:
     url = _remote_url()
-    if "github.com" in url:
+    if not url:
+        return None
+    host = _remote_host(url)
+    if not host:
+        return None
+    if host == "github.com" or host.endswith(".github.com"):
         return "github"
-    if "gitlab" in url:
+    if "gitlab" in host:
         return "gitlab"
-    if "bitbucket.org" in url:
+    if host == "bitbucket.org" or host.endswith(".bitbucket.org"):
         return "bitbucket"
     return None
 
@@ -143,11 +187,18 @@ def _repo_slug(provider: str) -> str:
     if provider == "gitlab":
         if os.environ.get("CI_PROJECT_ID") and os.environ.get("GITLAB_API_URL"):
             return os.environ["CI_PROJECT_ID"]
-        m = re.search(r"gitlab[^/]*/(.+?)(?:\.git)?$", _remote_url())
+        # URL-style (https://gitlab.com/group/project.git), self-hosted
+        # subpaths, and SCP-style (git@gitlab.com:group/project.git) must all
+        # preserve the full group/subgroup namespace (2429).
+        url = _remote_url()
+        m = (
+            re.search(r"://[^/]+/+(.+?)(?:\.git)?/?$", url)
+            or re.search(r"^[^@]+@[^:/]+:(.+?)(?:\.git)?/?$", url)
+        )
         if not m:
             console.print("[bold red]pulse-notify: could not derive a GitLab project path from the origin remote[/bold red]")
             sys.exit(2)
-        return m.group(1)
+        return m.group(1).rstrip("/")
     m = re.search(r"bitbucket\.org[:/](.+?)(?:\.git)?$", _remote_url())
     if not m:
         console.print("[bold red]pulse-notify: could not derive a Bitbucket workspace/repo from the origin remote[/bold red]")
@@ -162,8 +213,18 @@ def _provider_api(provider: str) -> tuple[str, dict]:
                 {"X-GitHub-Api-Version": "2022-11-28"})
     if provider == "gitlab":
         base = os.environ.get("GITLAB_API_URL", "https://gitlab.com/api/v4")
+        # PRIVATE-TOKEN travels in a header — never let an explicit override
+        # send credentials over cleartext (CWE-319). The diagnostic must NOT
+        # echo the URL: overrides may embed user:pass (2430).
+        if urlparse(base).scheme != "https":
+            console.print("[bold red]pulse-notify: GITLAB_API_URL must be https — tokens would transit in plaintext[/bold red]")
+            sys.exit(2)
         return (f"{base}/projects/{_repo_slug(provider).replace('/', '%2F')}", {})
     base = os.environ.get("BITBUCKET_API_URL", "https://api.bitbucket.org/2.0")
+    # Same cleartext guard for Basic auth; URL never echoed (may carry creds).
+    if urlparse(base).scheme != "https":
+        console.print("[bold red]pulse-notify: BITBUCKET_API_URL must be https — credentials would transit in plaintext[/bold red]")
+        sys.exit(2)
     return (f"{base}/repositories/{_repo_slug(provider)}", {})
 
 
@@ -186,15 +247,32 @@ def _provider_endpoints(provider: str, api: str, pr: str) -> tuple[str, str | No
     return (f"{api}/pullrequests/{pr}/comments?pagelen=100", None)  # bitbucket update needs version; handled separately
 
 
-def _bitbucket_update(api: str, comment_id: str, body: dict, headers: dict) -> None:
-    """Bitbucket in-place comment edit requires the current version hash."""
-    cur = _curl_json(f"{api}/pullrequests/comments/{comment_id}", headers=headers)
+def _bitbucket_update(api: str, pr: str, comment_id: str, body: dict, headers: dict) -> None:
+    """Bitbucket in-place comment edit requires the current version hash.
+
+    PR-scoped path ({pr}/comments/{id}): the repo-global
+    /pullrequests/comments/{id} endpoint resolves a comment REGARDLESS of
+    which PR it lives on — a stale marker match on another PR would silently
+    edit the wrong thread (2431)."""
+    cur = _curl_json(f"{api}/pullrequests/{pr}/comments/{comment_id}", headers=headers)
     body.update({"content": {"raw": body.pop("raw")}, "version": cur.get("version")})
-    _curl_json(f"{api}/pullrequests/comments/{comment_id}", method="PUT", headers=headers, body=body)
+    _curl_json(f"{api}/pullrequests/{pr}/comments/{comment_id}", method="PUT", headers=headers, body=body)
 
 
 def _pr_comment(dir_: str | None, pr: str | None, marker: str, provider: str | None) -> None:
-    provider = (provider or _detect_provider() or "github").lower()
+    provider_explicit = (provider or os.environ.get("PULSE_NOTIFY_PROVIDER") or "").lower() or None
+    provider = (provider_explicit or _detect_provider() or "github").lower()
+    if not provider_explicit and provider == "github":
+        # Explicitness over guessing: an unrecognized origin host is an error,
+        # not a silent github assumption — tokens would leak to the wrong API
+        # host (2430). Diagnostic prints the HOSTNAME only: a raw remote can
+        # embed user:pass.
+        url = _remote_url()
+        host = _remote_host(url) if url else None
+        if url and host and not host.endswith(".github.com") and host != "github.com" \
+                and "gitlab" not in host and "bitbucket" not in host:
+            console.print(f"[bold red]pulse-notify: origin remote host {host} is not github/gitlab/bitbucket — pass --provider explicitly[/bold red]")
+            sys.exit(2)
     if provider not in PROVIDERS:
         console.print(f"[bold red]pulse-notify: unknown provider '{provider}' — choose from {', '.join(PROVIDERS)}[/bold red]")
         sys.exit(2)
@@ -272,15 +350,255 @@ def _pr_comment(dir_: str | None, pr: str | None, marker: str, provider: str | N
         )
         if existing:
             payload = {"raw": body}
-            _bitbucket_update(api, str(existing["id"]), payload, headers)
+            _bitbucket_update(api, pr, str(existing["id"]), payload, headers)
             console.print(f"[green]pulse-notify: updated PR #{pr} comment {existing['id']}[/green]")
         else:
             created = _curl_json(f"{api}/pullrequests/{pr}/comments", method="POST", headers=headers, body={"content": {"raw": body}})
             console.print(f"[green]pulse-notify: created PR #{pr} comment {created.get('id', '(ok)')}[/green]")
 
 
+
+
+
+# ---- annotations (::error workflow commands) ---------------------------------
+# GitHub renders these as file annotations on the PR/commit — no app token.
+
+WEBHOOK_CAPS = {"slack": 3000, "discord": 2000, "teams": 28000, "json": 60000}
+
+
+def _esc_prop(v: str) -> str:
+    return (str(v).replace("%", "%25").replace("\r", "%0D")
+            .replace("\n", "%0A").replace(":", "%3A").replace(",", "%2C"))
+
+
+def _esc_data(v: str) -> str:
+    return str(v).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def _ini_pulse_value(name: str) -> str | None:
+    """Read a --pulse-* option from pytest.ini/tox.cfg/pyproject in pytest's
+    option syntax: both `--pulse-x=VAL` and the NEXT-LINE `--pulse-x VAL` (40).
+    pytest.ini addopts entries are whitespace tokens, so scan tokens."""
+    for ini_name in ("pytest.ini", "tox.ini", "setup.cfg", "pyproject.toml"):
+        ini = Path.cwd() / ini_name
+        try:
+            text = ini.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        tokens = text.split()
+        for i, tok in enumerate(tokens):
+            key = f"--{name}"
+            if tok == key and i + 1 < len(tokens):
+                return tokens[i + 1].strip("\"'")
+            if tok.startswith(key + "="):
+                return tok.split("=", 1)[1].strip("\"'")
+    return None
+
+
+def _report_output_dir(output_dir: str | None) -> str:
+    """The reporter's output dir: explicit flag > PULSE_REPORT_DIR > pytest.ini
+    --pulse-output-dir > the reporter's DEFAULT ("pulse-report", matching
+    plugin.DEFAULT_OUTPUT_DIR — a bare --annotations must open the report dir
+    the reporter actually wrote, not CWD; 39/1880)."""
+    return (output_dir or os.environ.get("PULSE_REPORT_DIR")
+            or _ini_pulse_value("pulse-output-dir")
+            or "pulse-report")
+
+
+def _resolve_report_file(output_dir: str | None) -> str:
+    """Configured outputFile aware (pytest.ini --pulse-output-file / default)."""
+    base = Path(_report_output_dir(output_dir)).expanduser()
+    # PY reporter writes playwright-pulse-report.json under the output dir;
+    # a pytest.ini may override via --pulse-output-file=... (option syntax both
+    # forms, thread 40).
+    name = _ini_pulse_value("pulse-output-file") or "playwright-pulse-report.json"
+    return str(base / name)
+
+
+def _annotations(output_dir: str | None) -> None:
+    report_path = _resolve_report_file(output_dir)
+    try:
+        with open(report_path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, json.JSONDecodeError) as e:
+        console.print(f"[bold red]pulse-notify: cannot read report at {report_path}: {e}[/bold red]")
+        sys.exit(2)
+    bad = [t for t in data.get("results") or []
+           if (t.get("final_status") or t.get("status")) in ("failed", "flaky")]
+    for t in bad:
+        st = t.get("final_status") or t.get("status")
+        file_ = _esc_prop(t.get("spec_file") or "unknown.spec")
+        title = _esc_prop(f"Pulse {st}")
+        name_flat = " ".join(str(t.get("name") or "").split())[:180]
+        msg_first = str(t.get("errorMessage") or "").splitlines()[0][:160] if t.get("errorMessage") else ""
+        msg = f"{st.upper()}: {name_flat}" + (f" — {msg_first}" if msg_first else "")
+        print(f"::error file={file_},line=1,title={title}::{_esc_data(msg)}")
+    if not bad:
+        console.print("[green]pulse-notify: no failed/flaky tests — no annotations to emit[/green]")
+
+
+# ---- generic webhook emitter ---------------------------------------------------
+# One hardened outbound path, four body shapes; URL never echoed on failure.
+
+def _clamp_for(template: str, text: str) -> str:
+    cap = WEBHOOK_CAPS.get(template, WEBHOOK_CAPS["json"])
+    limit = max(cap - 300, 500)
+    if len(text) <= limit:
+        return text
+    return text[: limit - 20] + "\n… [truncated to fit the provider payload cap]"
+
+
+def _webhook_body(template: str, raw_text: str) -> dict:
+    text = _clamp_for(template, raw_text)
+    now = datetime.now(timezone.utc).isoformat()
+    if template == "slack":
+        return {"text": _clamp_for(template, "Pulse test run brief"),
+                "blocks": [{"type": "section", "text": {"type": "mrkdwn", "text": text}}]}
+    if template == "discord":
+        return {"content": text}
+    if template == "teams":
+        return {"type": "message",
+                "attachments": [{"contentType": "application/vnd.microsoft.card.thumbnail",
+                                 "content": {"title": "Pulse test run brief", "text": text}}]}
+    return {"text": text, "source": "pulse-notify", "template": "json", "ts": now}
+
+
+def _webhook(url: str, template: str, output_dir: str | None) -> None:
+    if not url:
+        console.print("[bold red]pulse-notify: --webhook-url requires a URL operand (or set PULSE_WEBHOOK_URL)[/bold red]")
+        sys.exit(2)
+    if not re.match(r"^https?://", url, re.I):
+        console.print("[bold red]pulse-notify: webhook URL must start with http:// or https://[/bold red]")
+        sys.exit(2)
+    allowed = ("json", "slack", "discord", "teams")
+    if template not in allowed:
+        console.print(f"[bold red]pulse-notify: --webhook-template must be one of {', '.join(allowed)}[/bold red]")
+        sys.exit(2)
+    text = _brief_text(output_dir)
+    body = _webhook_body(template, text)
+    # 15: read the HTTP status SEPARATELY from transport errors — no
+    # --fail-with-body, so a 404 doesn't masquerade as a network failure.
+    # 14: the URL is never echoed in any diagnostic below.
+    cmd = ["curl", "-s", "-w", "\n%{http_code}", "-X", "POST",
+           "-H", "Content-Type: application/json", "--data", json.dumps(body), "--", url]
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+    except (FileNotFoundError, PermissionError) as e:
+        # curl missing / not executable — a startup failure is its own class
+        console.print(f"[bold red]pulse-notify: webhook delivery could not start ({type(e).__name__}: curl not found or not executable?) — template {template}[/bold red]")
+        sys.exit(2)
+    except subprocess.TimeoutExpired:
+        console.print(f"[bold red]pulse-notify: webhook delivery timed out after 60s — template {template}[/bold red]")
+        sys.exit(2)
+    lines = proc.stdout.strip().splitlines()
+    try:
+        http_status = int(lines[-1])
+    except (IndexError, ValueError):
+        console.print(f"[bold red]pulse-notify: webhook delivery failed (no HTTP status) — template {template}[/bold red]")
+        sys.exit(2)
+    if proc.returncode != 0 and http_status == 0:
+        console.print(f"[bold red]pulse-notify: webhook delivery failed (network/transport, curl rc {proc.returncode}) — template {template}[/bold red]")
+        sys.exit(2)
+    if not (200 <= http_status < 300):
+        console.print(f"[bold red]pulse-notify: webhook rejected with HTTP {http_status} — check the endpoint ({template} body shape)[/bold red]")
+        sys.exit(2)
+    console.print(f"[green]pulse-notify: brief delivered via webhook ({template}) — HTTP {http_status}[/green]")
+
+# ---- quarantine emitter ------------------------------------------------------
+# Tests misbehaving N consecutive runs get a ready-to-apply skip fixture.
+# Advisory by default; --fail-on-quarantine exits 1 for CI-post flows.
+
+def _quarantine(output_dir: str | None, min_runs_raw: str | bool, fail_on: str | bool) -> None:
+    try:
+        min_runs = int(str(min_runs_raw))
+    except (TypeError, ValueError):
+        min_runs = -1
+    if min_runs < 1:
+        console.print("[bold red]pulse-notify: --quarantine-min-runs needs a positive integer[/bold red]")
+        sys.exit(2)
+    q = _readiness_for_dir(output_dir or str(_mcp_output_dir()), min_runs)
+    if q["count"] == 0:
+        console.print("[green]pulse-notify: no quarantine candidates — no test crossed the consecutive-bad threshold[/green]")
+        return
+    cands = q["candidates"]
+    entries = ",\n    ".join(
+        f"{json.dumps(c['identity'])},  # {c['consecutiveBadRuns']} consecutive bad runs; last passed: {c['lastPassed'] or 'never in window'}"
+        for c in cands
+    )
+    print("# 🔒 Quarantine candidates")
+    print()
+    print(f"{q['count']} test(s) misbehaved in {q['minRuns']}+ consecutive runs (window: {q['windowRuns']}). Flake is not a one-off — quarantine while triaging:")
+    print()
+    print("# conftest.py — Pulse quarantine (generated; remove entries as they pass 3+ runs)")
+    print("import pytest")
+    print()
+    print("QUARANTINED = {")
+    print("    " + entries + ",")
+    print("}")
+    print()
+    print("@pytest.fixture(autouse=True)")
+    print("def _pulse_quarantine(request):")
+    # 16: EXACT identity match only — substring matching once skipped
+    # `test_login` when only `test_login_admin` was quarantined. The reporter
+    # strips parametrize suffixes from titles, so nodeids carry a suffix the
+    # display name lacks: compare with the SAME suffix-stripping rule.
+    print("    def _norm(nodeid: str) -> str:")
+    print("        base = nodeid.split(\"[\", 1)[0]")
+    print("        return base.rsplit(\"::\", 1)[-1]")
+    print("    @pytest.fixture(autouse=True)")
+    print("    def _pulse_quarantine(request):")
+    print("        \"\"\"Skip ONLY tests whose exact identity is quarantined.\"\"\"")
+    print("        path = str(request.node.fspath)")
+    print("        name = _norm(request.node.nodeid)")
+    print("        for q in QUARANTINED:")
+    print("            q_name = q.rsplit(\" [\", 1)[0] if q.endswith(\"]\") else q")
+    print("            proj = q.rsplit(\" [\", 1)[1][:-1] if q.endswith(\"]\") else None")
+    print("            if name == q_name and (proj is None or proj in path or proj in request.node.keywords):")
+    print("                pytest.skip(\"Quarantined: recurring flake — see Pulse brief\")")
+    print()
+    # 42: a display title (`test_auth > test_auth.py > test_login`) breaks
+    # `pytest -k` — reproduce via the pytest NODE ID instead.
+    worst = cands[0]
+    nodeid = worst.get("identity") or worst.get("name") or ""
+    nodeid = str(nodeid).split(" [")[0].replace(" > ", "::")
+    print(f"Reproduce the worst offender first: pytest {json.dumps(nodeid)}")
+    print()
+    print("_Remove entries as they pass 3+ consecutive runs — pulse_quarantine_readiness shows the streak decay._")
+    if fail_on:
+        console.print(f"[yellow]pulse-notify: {q['count']} quarantine candidate(s) — exiting 1 (--fail-on-quarantine)[/yellow]")
+        sys.exit(1)
+
+
+def _mcp_output_dir() -> str:
+    import pytest_pulse.mcp_server as m
+    return str(m.OUTPUT_DIR)
+
+
+def _readiness_for_dir(dir_: str, min_runs: int) -> dict:
+    """Run t_quarantine_readiness against an explicit dir (scoped override)."""
+    import pytest_pulse.mcp_server as m
+    orig = m.OUTPUT_DIR
+    m.OUTPUT_DIR = Path(dir_).expanduser().resolve()
+    try:
+        return m.t_quarantine_readiness({}, {"minRuns": min_runs})
+    finally:
+        m.OUTPUT_DIR = orig
+
 def main(argv: list[str] | None = None) -> None:
     a = _parse_args(argv)
+    if a.pop("webhook_flag_bare", False):
+        console.print("[bold red]pulse-notify: --webhook-url requires a URL operand (or set PULSE_WEBHOOK_URL)[/bold red]")
+        sys.exit(2)
+    if a["quarantine"]:
+        _quarantine(a["outputdir"], a["quarantine_min_runs"], a["fail_on_quarantine"])
+        return
+    if a["annotations"]:
+        _annotations(a["outputdir"])
+        return
+    if a["webhook_url"]:
+        template = str(a.get("webhook_template") or "json").lower()
+        _webhook(a["webhook_url"], template, a["outputdir"])
+        return
     if a["step_summary"]:
         _step_summary(a["outputdir"])
         return

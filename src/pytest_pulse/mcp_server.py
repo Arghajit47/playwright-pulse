@@ -29,7 +29,7 @@ from pathlib import Path
 
 PROTOCOL_VERSION = "2025-06-18"
 SERVER_NAME = "pytest-pulse-mcp"
-SERVER_VERSION = "1.0.1"
+SERVER_VERSION = "1.0.3"
 
 # ---------------------------------------------------------------- args
 
@@ -156,12 +156,21 @@ def _env_summary(run: dict) -> list[dict]:
 # ---------------------------------------------------------------- attachment / trace paths (sandboxed)
 
 def _sandbox(rel_path: str) -> Path | None:
+    """Resolve an attachment path INSIDE the output dir, then double-check the
+    FINAL target (symlink chains resolve on the second pass too) stays inside
+    — `../` traversal and symlink escapes both fail relative_to (27)."""
     if not rel_path:
         return None
-    p = (OUTPUT_DIR / rel_path).resolve()
     try:
+        p = (OUTPUT_DIR / rel_path).resolve()
         p.relative_to(OUTPUT_DIR)
-    except ValueError:
+    except (ValueError, OSError):
+        return None
+    # symlink chain: the resolved real path must also live inside OUTPUT_DIR
+    try:
+        real = p.resolve()
+        real.relative_to(OUTPUT_DIR)
+    except (ValueError, OSError):
         return None
     return p if p.exists() else None
 
@@ -301,7 +310,11 @@ TOOLS = [
     {"name": "pulse_diagnose", "description": "One-call triage for a failed test: error evidence, retry drift, cross-run recurrence, trace evidence."},
     {"name": "pulse_compare_runs", "description": "Diff latest run vs previous history run: newly broken, fixed, still-broken tests."},
     {"name": "pulse_get_performance", "description": "Slowest tests and steps, total test time, retry-wasted time, duration trend watch."},
-    {"name": "pulse_get_brief", "description": "Ready-to-paste markdown standup brief of the run."},
+    {"name": "pulse_get_brief", "description": "Ready-to-paste standup brief; format arg: markdown (default) | slack | html."},
+    {"name": "pulse_predict", "description": "Least-squares pass-rate projection over the trend window: improving/degrading/flat verdict, projected next 5 runs, breach-in-N when passRateFloor given (needs 3+ archived runs).",
+     "inputSchema": {"type": "object", "properties": {"runs": {"type": "integer", "minimum": 3, "maximum": 15, "description": "Trend window size (default 10)"}, "passRateFloor": {"type": "number", "description": "Breach threshold in percent"}}}},
+    {"name": "pulse_quarantine_readiness", "description": "Tests misbehaving in minRuns+ consecutive archived runs (flaky attempts count bad; skipped breaks the streak). Feeds the pulse-notify --quarantine skip-hook emitter.",
+     "inputSchema": {"type": "object", "properties": {"minRuns": {"type": "integer", "minimum": 1, "default": 2, "description": "Consecutive-bad-run threshold"}}}},
 ]
 
 PROMPTS = [
@@ -530,9 +543,14 @@ def t_trends(report, args):
     flaky_tests = []
     total_outcome_obs = 0
     total_failed_obs = 0
+    weighted_penalty = 0.0
     for key, a in appearance.items():
         total_outcome_obs += a["total"]
         total_failed_obs += a["failed"] + a["flaky"]
+        # Stability penalty: failed = 1.0, flaky = 0.5 (item 18: weighted
+        # parity with the JS 0.3.6 formula — a recovered flake costs half a
+        # hard failure).
+        weighted_penalty += a["failed"] * 1.0 + a["flaky"] * 0.5
         if a["total"] >= 2 and (a["failed"] > 0 or a["flaky"] > 0) and a["ok"] > 0:
             flaky_tests.append({
                 "name": a["sample"],
@@ -544,10 +562,10 @@ def t_trends(report, args):
             })
     flaky_tests.sort(key=lambda x: -x["flakeRatePercent"])
 
-    # Run-level stability score (0–100): instability = 1 per failed + 1 per flaky
-    # observation share; window-observable (matches the JS implementation).
+    # Run-level stability score (0–100): penalty = 1 per failed + 0.5 per flaky
+    # observation (weighted, matching the JS 0.3.6 formula — item 18 fix).
     stability_score = (
-        max(0, round((1 - min(1, total_failed_obs / total_outcome_obs)) * 100))
+        max(0, round((1 - min(1, weighted_penalty / total_outcome_obs)) * 100))
         if total_outcome_obs else None
     )
 
@@ -574,11 +592,54 @@ def t_trends(report, args):
             "netStatusChange": (last.get("failed") or 0) - (first.get("failed") or 0),
         }
 
+    # ---- groupBy (browser|group): worst-first slices w/ pass rate ----
+    group_by = (args or {}).get("groupBy")
+    groups = None
+    if group_by in ("browser", "group"):
+        gmap: dict = {}
+        # Seed groups from CURRENT results too: with no archives, a report
+        # holding a failed test previously produced groups: [] and the group
+        # only appeared once an archive seeded it (thread 21).
+        for t in report.get("results", []):
+            g = t.get("browser") if group_by == "browser" else (t.get("group") or t.get("suiteName") or "ungrouped")
+            gmap.setdefault(g, {"pass": 0, "total": 0})
+        for h in runs:
+            for t in h.get("results", []):
+                g = t.get("browser") if group_by == "browser" else (t.get("group") or t.get("suiteName") or "ungrouped")
+                gmap.setdefault(g, {"pass": 0, "total": 0})
+        for t in report.get("results", []):
+            g = t.get("browser") if group_by == "browser" else (t.get("group") or t.get("suiteName") or "ungrouped")
+            st = t.get("final_status") or t.get("status")
+            gmap[g]["total"] += 1
+            if st in ("passed", "flaky"):
+                gmap[g]["pass"] += 1
+        groups = [
+            {"group": g, "passRatePercent": round(v["pass"] / v["total"] * 1000) / 10, "tests": v["total"]}
+            for g, v in sorted(gmap.items(), key=lambda kv: (kv[1]["pass"] / max(kv[1]["total"], 1)))
+            if v["total"] > 0
+        ]
+
+    # ---- anomaly: z-score on the latest run's failure share vs window ----
+    anomaly = None
+    if len(out_runs) >= 4:
+        shares = [(r["failed"] / r["total"]) if r.get("total") else 0.0 for r in out_runs]
+        latest = shares[-1]
+        hist = shares[:-1]
+        mean = sum(hist) / len(hist)
+        var = sum((x - mean) ** 2 for x in hist) / len(hist)
+        sd = var ** 0.5
+        z = (latest - mean) / sd if sd > 0 else 0.0
+        severity = "alert" if abs(z) >= 3 else ("watch" if abs(z) >= 2 else None)
+        if severity:
+            anomaly = {"z": round(z, 2), "severity": severity}
+
     return {"historyRuns": len(all_runs), "windowRuns": len(out_runs), "runs": out_runs,
             "stabilityScore": stability_score,
             "flakyTests": flaky_tests[:20],
             "failureLedger": ledger,
             "newlyBrokenInLatestRun": newly_broken,
+            "groups": groups,
+            "anomaly": anomaly,
             "hint": "Some tests newly broke in the latest run — prime candidates for triage." if newly_broken else None}
 
 def _newly_broken(report, runs):
@@ -682,6 +743,256 @@ def t_performance(report, args):
             "retryWastedMs": retry_wasted,
             "slowestTests": tests[:10], "slowestSteps": steps, "durationTrendWatch": []}
 
+
+
+
+
+def t_quarantine_readiness(report, args):
+    """Quarantine candidates: identities with a trailing N-run bad streak.
+
+    Streak semantics (JS parity): a recovered flake (outcome/status flaky,
+    even when the final status is passed) counts BAD — it burned an attempt.
+    A skipped run breaks the streak. Identity = titlePath + [`project`] tag.
+    """
+    try:
+        min_runs = int((args or {}).get("minRuns") or (args or {}).get("min_runs") or 2)
+    except (TypeError, ValueError):
+        min_runs = 2
+    min_runs = max(1, min_runs)
+
+    per_run = _load_history_runs()
+    streak: dict = {}
+    for r in per_run:
+        run_ts = (r.get("run") or {}).get("timestamp")
+        results = r.get("results") or []
+        # 23: count each distinct identity at most once per archived run —
+        # the reporter strips parametrize suffixes from titles while keeping
+        # distinct ids, so two failing cases of one parametrized test share a
+        # display name and previously double-charged the streak.
+        seen_in_run: set = set()
+        for t in results:
+            st_raw = t.get("final_status") or t.get("status") or "unknown"
+            outcome = t.get("outcome")
+            is_flaky_attempt = outcome == "flaky" or st_raw == "flaky"
+            status = "flaky" if is_flaky_attempt else st_raw
+            # 22: a test ABSENT from a run breaks the streak — streaks must
+            # reach the LATEST archive with no gaps. Track per-run presence;
+            # identities missing from this run cannot keep a trailing streak.
+            proj = (t.get("browser") or t.get("projectName") or "").strip()
+            identity = t.get("name") or ""
+            if proj:
+                identity = f"{identity} [{proj}]"
+            seen_in_run.add(identity)
+            rec = streak.setdefault(identity, {"badStreak": 0, "lastGood": None, "sampleName": t.get("name") or ""})
+            if status in ("failed", "flaky", "timedout"):
+                rec["badStreak"] += 1
+            elif status == "passed":
+                rec["badStreak"] = 0
+                rec["lastGood"] = run_ts
+            elif status == "skipped":
+                rec["badStreak"] = 0
+        # presence-gap pass: every identity that EXISTS but skipped this run
+        # has its trailing streak broken (absence = cannot confirm it kept failing)
+        for ident, rec in streak.items():
+            if ident not in seen_in_run:
+                rec["badStreak"] = 0
+
+    candidates = [
+        {
+            "identity": ident,
+            "name": rec["sampleName"],
+            "consecutiveBadRuns": rec["badStreak"],
+            "lastPassed": rec["lastGood"],
+        }
+        for ident, rec in streak.items()
+        if rec["badStreak"] >= min_runs
+    ]
+    candidates.sort(key=lambda c: -c["consecutiveBadRuns"])
+    return {
+        "windowRuns": len(per_run),
+        "minRuns": min_runs,
+        "candidates": candidates,
+        "count": len(candidates),
+        "hint": (
+            f"These test(s) misbehaved in {min_runs}+ consecutive archived runs — candidates for quarantine while triaging."
+            if candidates else "No identity crossed the quarantine threshold in this window."
+        ),
+    }
+
+def t_predict(report, args):
+    """Least-squares pass-rate projection across the window (JS parity).
+
+    Verdict order: degrading > improving > flat. Flat data never projects a
+    breach — a flat 85% series with a 90% floor is 'flat, below floor', not a
+    breach prediction (JS wave-4 lesson: slope from noise mislabels verdicts).
+    """
+    runs_arg = (args or {}).get("runs")
+    try:
+        window = min(max(int(runs_arg), 3), 15) if runs_arg else 10
+    except (TypeError, ValueError):
+        window = 10
+    floor_raw = (args or {}).get("passRateFloor")
+    try:
+        floor = float(floor_raw) if floor_raw is not None else None
+    except (TypeError, ValueError):
+        floor = None
+
+    all_runs = _load_history_runs()
+    window_runs = all_runs[-window:]
+    series = []
+    for h in window_runs:
+        r = h.get("run", h)
+        total = r.get("totalTests") or 0
+        passed = r.get("passed") or 0
+        series.append(round((passed / total * 1000) / 10, 1) if total else None)
+    cur = t_summary(report)
+    total = cur.get("totalTests") or 0
+    series.append(round((cur.get("passed", 0) / total * 1000) / 10, 1) if total else None)
+    pts = [(i, v) for i, v in enumerate(series) if v is not None]
+    if len(pts) < 3:
+        return {"verdict": "insufficient-history", "windowRuns": len(pts),
+                "hint": "Need 3+ runs with totals before projecting."}
+
+    n = len(pts)
+    xs = list(range(n))
+    ys = [v for _, v in pts]
+    x_mean = (n - 1) / 2
+    y_mean = sum(ys) / n
+    denom = sum((x - x_mean) ** 2 for x in xs) or 1
+    slope = sum((xs[i] - x_mean) * (ys[i] - y_mean) for i in range(n)) / denom
+    intercept = y_mean - slope * x_mean
+
+    if slope < -0.5:
+        verdict = "degrading"
+    elif slope > 0.5:
+        verdict = "improving"
+    else:
+        verdict = "flat"
+
+    breach_in = None
+    projected = [round(intercept + slope * x, 1) for x in range(n, n + 5)]
+    if verdict == "degrading" and floor is not None and slope < 0:
+        for i, v in enumerate(projected):
+            if v < floor:
+                breach_in = i + 1
+                break
+
+    return {
+        "verdict": verdict,
+        "slopePerRun": round(slope, 2),
+        "currentPassRate": ys[-1],
+        "projectedNext5": projected,
+        "passRateFloor": floor,
+        "breachInRuns": breach_in,
+        "hint": (
+            f"Pass rate degrading at {slope:.2f}%/run — breaches the {floor}% floor in ~{breach_in} run(s)."
+            if breach_in else
+            (f"Flat series — no projection from noise even though current {ys[-1]}% sits {'below' if floor and ys[-1] < floor else 'above'} your floor."
+             if verdict == "flat" and floor is not None else None)
+        ),
+    }
+
+
+
+# ── Owner routing (CODEOWNERS, JS parity) ─────────────────────────────────────
+# Repo-relative spec paths (reporter contract) make substring anchors safe.
+
+_CODEOWNERS_CACHE = {"path": None, "mtime": None, "rules": []}
+
+
+def parse_codeowners(text: str) -> list:
+    rules = []
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        rules.append({"pattern": parts[0], "owners": parts[1:]})
+    return rules  # file order; LAST match wins at lookup time
+
+
+def owner_pattern_matches(pattern: str, file_path: str) -> bool:
+    # GitHub semantics (threads 25): a leading "/" anchors to the repo ROOT;
+    # no slash prefix = matches at any depth. dir/ endings scope to that
+    # directory. Exact-path matches (root-anchored or any-depth) require a
+    # PATH-BOUNDARY, so `/tests/login.py` no longer swallows
+    # `tests/login.py.bak` (prefix without boundary).
+    anchored = pattern.startswith("/")
+    pat = pattern.lstrip("/")
+    starred = "*" in pat
+    ends_dir = pat.endswith("/")
+    p = pat.rstrip("/")
+    if starred:
+        rx = ("^" if anchored else "(^|.*/)") + ".".join(re.escape(seg) for seg in p.split("*"))
+        rx += "(/.*)?$" if ends_dir else "$"
+        return re.match(rx, file_path) is not None
+    if ends_dir:
+        return file_path.startswith(p + "/") if anchored else (file_path.startswith(p + "/") or ("/" + p + "/") in file_path + "/")
+    # exact path: equal, or an exact path SEGMENT boundary match
+    if anchored:
+        return file_path == p or file_path.startswith(p + "/")
+    return file_path == p or file_path.startswith(p + "/") or file_path.endswith("/" + p) or ("/" + p + "/") in file_path
+
+
+def owners_for_file(rules: list, file_path: str):
+    owners = None
+    for r in rules:
+        if owner_pattern_matches(r["pattern"], file_path):
+            owners = r["owners"]
+    return owners  # last match wins; None = unowned
+
+
+def resolve_owners(report_dir, test):
+    """CODEOWNERS for a test row (mtime-cached per process).
+
+    Threads 02/26: GitHub consults the FIRST existing file among
+    `.github/CODEOWNERS`, root `CODEOWNERS`, `docs/CODEOWNERS` — later files
+    never contribute rules. And spec_file is a basename: keep the repo-relative
+    directory (suiteName/cwd hints) so `/tests/auth/` rules can match.
+    """
+    import os as _os
+    base_candidates = [
+        _os.path.join(report_dir, ".github", "CODEOWNERS"),
+        _os.path.join(_os.path.dirname(report_dir.rstrip("/") or "."), ".github", "CODEOWNERS"),
+        _os.path.join(report_dir, "CODEOWNERS"),
+        _os.path.join(_os.path.dirname(report_dir.rstrip("/") or "."), "CODEOWNERS"),
+        _os.path.join(report_dir, "docs", "CODEOWNERS"),
+        ".github/CODEOWNERS",  # repo-root fallback when report dir != repo root
+        "CODEOWNERS",
+        "docs/CODEOWNERS",
+    ]
+    authoritative = None
+    for c in base_candidates:
+        try:
+            st = _os.stat(c)
+            if not (st.st_mode & 0o170000) == 0o100000:  # regular file
+                continue
+        except OSError:
+            continue
+        authoritative = c  # FIRST hit wins; do NOT fall through to later files
+        break
+    if not authoritative:
+        return None
+    key = test.get("spec_file") or test.get("name") or ""
+    if not key:
+        return None
+    # 26: rebuild a repo-relative lookup path when only a basename survived.
+    # The plugin embeds the suite path in `name` (" > Chrome Project > scenarios.spec.js")
+    # and suiteName carries the project dir; prefer an explicit repo-path field
+    # when the reporter provides one.
+    rel = (test.get("file") or test.get("testFilePath") or "")
+    lookup = rel or key
+    try:
+        st2 = _os.stat(authoritative)
+        if _CODEOWNERS_CACHE["path"] != authoritative or _CODEOWNERS_CACHE["mtime"] != st2.st_mtime:
+            with open(authoritative, "r", encoding="utf-8") as fh:
+                _CODEOWNERS_CACHE.update(path=authoritative, mtime=st2.st_mtime, rules=parse_codeowners(fh.read()))
+        return owners_for_file(_CODEOWNERS_CACHE["rules"], lookup)
+    except OSError:
+        return None
+
 def t_brief(report, args):
     s = t_summary(report)
     # One-snapshot window data for the headline (stability) + comparison below.
@@ -714,6 +1025,22 @@ def t_brief(report, args):
             if hint:
                 lines.append(f"  ↳ {hint}")
         lines.append("")
+        # Owner routing: CODEOWNERS last-match-wins on the spec file. Failed
+        # tests grouped per owner so PR comments @-mention directly.
+        dir_ = (args or {}).get("_dir") or "."
+        by_owner: dict = {}
+        for t in report.get("results") or []:
+            if (t.get("final_status") or t.get("status")) != "failed":
+                continue
+            owners = resolve_owners(dir_, t)
+            key = " ".join(owners) if owners else "(unowned)"
+            by_owner.setdefault(key, []).append(t.get("name") or t.get("id") or "?")
+        if by_owner:
+            lines += ["## Failure owners", ""]
+            for owner, tests in by_owner.items():
+                shown = ", ".join(tests[:3]) + (", …" if len(tests) > 3 else "")
+                lines.append(f"- {owner}: {len(tests)} broken — {shown}")
+            lines.append("")
         if window.get("newlyBrokenInLatestRun"):
             lines.append("## What changed vs last run")
             nb = window["newlyBrokenInLatestRun"]
@@ -729,8 +1056,40 @@ def t_brief(report, args):
         lines.append("1. All green — consider archiving this run and keeping an eye on pulse_get_performance's duration watch.")
         if flaky_tests:
             lines.append(f"2. Flaky watch: {flaky_tests[0]['name']} misbehaved {flaky_tests[0]['flakeRatePercent']}% of its recent runs — fix before it blocks someone.")
-    return {"format": "markdown", "text": "\n".join(lines),
-            "hint": "Ready to paste into Slack/email."}
+    text = "\n".join(lines)
+    fmt = ((args or {}).get("format") or "markdown").lower()
+    if fmt in ("md", "markdown"):
+        return {"format": "markdown", "text": text, "hint": "Ready to paste into Slack/email."}
+    if fmt == "slack":
+        # mrkdwn: headings -> *bold*, code ticks stay
+        slack = []
+        for ln in text.splitlines():
+            if ln.startswith("# "):
+                ln = "*" + ln[2:].strip() + "*"
+            elif ln.startswith("## "):
+                ln = "*" + ln[3:].strip() + "*"
+            slack.append(ln)
+        return {"format": "slack", "text": "\n".join(slack), "hint": "mrkdwn for Slack blocks."}
+    if fmt == "html":
+        import html as _html
+
+        def esc(v):
+            return _html.escape(v, quote=False)
+
+        parts = []
+        for ln in text.splitlines():
+            if not ln.strip():
+                continue
+            if ln.startswith("## "):
+                parts.append(f"<h2>{esc(ln[3:])}</h2>")
+            elif ln.startswith("# "):
+                parts.append(f"<h1>{esc(ln[2:])}</h1>")
+            elif ln.startswith("- "):
+                parts.append(f"<li>{esc(ln[2:])}</li>")
+            else:
+                parts.append(f"<p>{esc(ln)}</p>")
+        return {"format": "html", "text": "<!doctype html><html><body>" + "\n".join(parts) + "</body></html>"}
+    raise ValueError(f"Unknown brief format {fmt!r} (markdown|slack|html)")
 
 
 def brief_text_for_cli(output_dir=None) -> str:
@@ -770,13 +1129,89 @@ TOOL_FUNCS = {
     "pulse_compare_runs": t_compare_runs,
     "pulse_get_performance": t_performance,
     "pulse_get_brief": t_brief,
+    "pulse_predict": t_predict,
+    "pulse_quarantine_readiness": t_quarantine_readiness,
 }
+
+
+
+def _resource_runs():
+    """history runs + current report as newest, DEDUPED (thread 03/28):
+    generate-trend copies the current report into history unchanged (same run
+    id), so a resource window must not count that run twice. Returns
+    (runs, state); state flags live-report status for payload routing."""
+    all_runs = list(_load_history_runs())
+    report = _load_report()
+    newest_id = (all_runs[-1].get("run") or {}).get("id") if all_runs else None
+    if report is not None:
+        cur_id = (report.get("run") or {}).get("id")
+        if cur_id and cur_id == newest_id:
+            return all_runs, {"current_is_archived": True}
+        all_runs.append(report)
+        return all_runs, {}
+    return all_runs, {"no_current": True}
+
+
+def _resource_payload(uri: str):
+    # Zero-total guards apply here too: t_summary is only reached when the
+    # chosen run actually has counts (thread 01).
+    runs, state = _resource_runs()
+    if not runs:
+        return None
+    # current-report-only URIs answer from the LATEST ARCHIVE when the live
+    # report file is absent (no_current), so clients still get a summary;
+    # `report/current` alone refuses to masquerade an archive as current.
+    newest = runs[-1]
+    live_current = not (state.get("no_current") or state.get("current_is_archived"))
+    r = newest.get("run") or {}
+    if uri == "pulse://summary/latest":
+        if not r.get("totalTests"):
+            return None  # empty run — no fabricated summary
+        return {
+            "totalTests": r.get("totalTests", 0), "passed": r.get("passed", 0),
+            "failed": r.get("failed", 0), "skipped": r.get("skipped", 0),
+            "flaky": r.get("flaky", 0), "duration": r.get("duration", 0),
+            "timestamp": r.get("timestamp"),
+        }
+    if uri == "pulse://runs/latest":
+        return newest
+    if uri == "pulse://trends/recent":
+        # Window over archives only when current is archived (already in runs);
+        # t_trends re-appends the current report — feed it the DEDUPED view.
+        window = runs[-10:] if state.get("current_is_archived") else runs
+        return t_trends(window[-1] if window else newest, {"runs": 10}) if window else None
+    if uri == "pulse://report/current":
+        if not live_current:
+            return None
+        return newest
+    if uri.startswith("pulse://trace/"):
+        test_id = uri[len("pulse://trace/"):]
+        for t in newest.get("results") or []:
+            if t.get("id") == test_id:
+                return {"testId": test_id, "tracePath": t.get("tracePath")}
+        return None
+    return None
 
 # ---------------------------------------------------------------- JSON-RPC stdio
 
 def _send(obj):
+    # HTTP mode: route into the per-request capture; stdio: write the line.
+    tls = getattr(_CAPTURE_TLS, "fn", None)
+    if tls is not None:
+        tls(obj)
+        return
     sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
     sys.stdout.flush()
+
+
+import threading as _threading
+_CAPTURE_TLS = _threading.local()
+
+
+def _build_capturing_send(buf):
+    def _capture(obj):
+        buf.append(obj)
+    return _capture
 
 def _result(id_, payload):
     text = json.dumps(payload, ensure_ascii=False)
@@ -788,11 +1223,36 @@ def handle(msg):
     if method == "initialize":
         _send({"jsonrpc": "2.0", "id": mid, "result": {
             "protocolVersion": PROTOCOL_VERSION,
-            "capabilities": {"tools": {}, "prompts": {}},
+            "capabilities": {"tools": {}, "prompts": {}, "resources": {}},
             "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
         }})
     elif method == "notifications/initialized":
         pass
+    elif method == "resources/list":
+        runs, _state = _resource_runs()
+        resources = [
+            {"uri": "pulse://summary/latest", "name": "Latest run summary", "mimeType": "application/json"},
+            {"uri": "pulse://runs/latest", "name": "Latest run archive", "mimeType": "application/json"},
+            {"uri": "pulse://trends/recent", "name": "Recent trends (last 10 runs)", "mimeType": "application/json"},
+            {"uri": "pulse://report/current", "name": "Full current report", "mimeType": "application/json"},
+        ]
+        if runs:
+            for t in (runs[-1].get("results") or [])[:50]:
+                if t.get("tracePath"):
+                    # Read returns JSON metadata (testId + tracePath), not the
+                    # binary itself — advertise honestly (thread 29).
+                    resources.append({"uri": f"pulse://trace/{t['id']}", "name": f"Trace: {t.get('name') or t['id']}", "mimeType": "application/json"})
+        _send({"jsonrpc": "2.0", "id": mid, "result": {"resources": resources}})
+    elif method == "resources/read":
+        uri = (msg.get("params") or {}).get("uri", "")
+        if _load_report() is None and not _load_history_runs():
+            _send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32002, "message": "No Pulse report found at the configured location."}})
+            return
+        payload = _resource_payload(uri)
+        if payload is None:
+            _send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32002, "message": f"Unknown or empty resource: {uri}"}})
+            return
+        _send({"jsonrpc": "2.0", "id": mid, "result": {"contents": [{"uri": uri, "mimeType": "application/json", "text": json.dumps(payload, ensure_ascii=False)}]}})
     elif method == "tools/list":
         _send({"jsonrpc": "2.0", "id": mid, "result": {"tools": TOOLS}})
     elif method == "prompts/list":
@@ -823,7 +1283,335 @@ def handle(msg):
     elif mid is not None:
         _send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": f"Unknown method: {method}"}})
 
+
+
+# ---------------------------------------------------------------- streamable-http transport
+
+import queue
+import threading
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+SESSION_TTL_S = 1800
+
+
+SSE_CLIENTS: list = []   # raw HTTP handlers in SSE mode (push targets)
+_SSE_LOCK = threading.Lock()
+
+
+class _Session:
+    def __init__(self):
+        self.messages = []          # responses for GET-SSE replay
+        self.new_event = threading.Event()   # signals queue.append
+        self.last_seen = time.time()
+
+
+_SESSIONS: dict = {}
+_SESSIONS_LOCK = threading.Lock()
+_ALLOWED_ORIGINS: set = {
+    o.strip() for o in (os.environ.get("PULSE_MCP_ALLOWED_ORIGINS") or "").split(",") if o.strip()
+}
+
+
+def _sessions_sweep() -> None:
+    now = time.time()
+    with _SESSIONS_LOCK:
+        stale = [sid for sid, sess in _SESSIONS.items() if now - sess.last_seen > SESSION_TTL_S]
+        for sid in stale:
+            del _SESSIONS[sid]
+
+
+_LOOPBACK_BIND: bool = True  # run_http flips False when bound to 0.0.0.0/a LAN IP
+
+
+def _origin_allowed(origin: str | None) -> bool:
+    # Native clients (no Origin header) are always trusted. Browser origins:
+    # loopback origins are trusted ONLY while the server binds loopback
+    # (30/CWE-346 — DNS-rebinding to a non-loopback bind must not inherit the
+    # localhost trust). A non-loopback bind requires an explicit allowlist hit.
+    if not origin:
+        return True
+    mt = re.match(r"^https?://([^/:]+)(:\d+)?$", origin)
+    if not mt:
+        return False
+    host = mt.group(1).lower()  # hostname WITHOUT the port for allowlist checks
+    if _LOOPBACK_BIND and host in ("localhost", "[::1]") or host.startswith("127.0.0.1"):
+        return True
+    # allowlist matches either full origin or bare host
+    return origin in _ALLOWED_ORIGINS or host in _ALLOWED_ORIGINS
+
+
+class _McpHttpHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "pulse-mcp"
+
+    def _cors(self, origin: str | None) -> None:
+        if origin:
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+        self.send_header("Access-Control-Allow-Headers",
+                         "Content-Type, Accept, Mcp-Session-Id, Mcp-Protocol-Version, Authorization, Last-Event-ID")
+
+    # ---- POST: JSON-RPC single/batch ----
+    def _framed(self, status: int, body: bytes, origin: str | None, ctype: str = "application/json") -> None:
+        # 31: HTTP/1.1 keep-alive needs an exact frame — a response with
+        # neither Content-Length nor Connection: close hangs readers.
+        self.send_response(status)
+        self._cors(origin)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_POST(self):
+        origin = self.headers.get("Origin")
+        if not _origin_allowed(origin):
+            self._framed(403, b'{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"Origin not allowed"}}', origin)
+            return
+        length = int(self.headers.get("Content-Length", 0) or 0)
+        raw = self.rfile.read(length).decode("utf-8", "replace")
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError:
+            self._framed(400, b'{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}', origin)
+            return
+        batch = payload if isinstance(payload, list) else [payload]
+
+        _sessions_sweep()  # 32: expire stale entries before validating ids
+        session_id = self.headers.get("Mcp-Session-Id")
+        with _SESSIONS_LOCK:
+            if session_id and session_id not in _SESSIONS:
+                self._framed(404, b'{"jsonrpc":"2.0","id":null,"error":{"code":-32001,"message":"Unknown session"}}', origin)
+                return
+            if not session_id and any(isinstance(m, dict) and m.get("method") == "initialize" for m in batch):
+                session_id = uuid.uuid4().hex
+                _SESSIONS[session_id] = _Session()
+
+        # notifications (no id) → 202 empty per message; requests → route
+        only_notifications = all(not isinstance(m, dict) or "id" not in m for m in batch)
+        responses = []
+        for msg in batch:
+            if not isinstance(msg, dict) or "id" not in msg:
+                try:
+                    handle(msg)  # side-effectful notifications still processed
+                except Exception:
+                    pass
+                continue
+            # thread-local reply capture: each request carries its own buffer
+            # (no global _send swap — two POSTs running concurrently on
+            # ThreadingHTTPServer must not append to each other's buffer).
+            buf = []
+            _capture = _build_capturing_send(buf)
+            try:
+                _CAPTURE_TLS.buf = buf
+                _CAPTURE_TLS.fn = _capture
+                handle(msg)
+            finally:
+                _CAPTURE_TLS.buf = None
+                _CAPTURE_TLS.fn = None
+            responses.extend(buf)
+
+        sess = _SESSIONS.get(session_id)
+        # streamable-HTTP: responses go back on the POST body; also enqueue for SSE replays
+        out = json.dumps(responses if payload_is_batch(payload) else (responses[0] if responses else None),
+                         ensure_ascii=False)
+        if sess is not None:
+            for resp in responses:
+                sess.messages.append(resp)
+            sess.new_event.set()
+            sess.last_seen = time.time()
+        if only_notifications:
+            # streamable-HTTP: ack notifications with 202 and an empty body
+            self.send_response(202)
+            self._cors(origin)
+            if session_id:
+                self.send_header("Mcp-Session-Id", session_id)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        self.send_response(200)
+        self._cors(origin)
+        self.send_header("Content-Type", "application/json")
+        if session_id:
+            self.send_header("Mcp-Session-Id", session_id)
+        self.send_header("Content-Length", str(len(out.encode("utf-8"))))
+        self.end_headers()
+        self.wfile.write(out.encode("utf-8"))
+
+    # ---- GET: SSE keep-alive stream ----
+    def do_GET(self):
+        origin = self.headers.get("Origin")
+        if not _origin_allowed(origin):
+            self.send_response(403)
+            self._cors(origin)
+            self.end_headers()
+            return
+        _sessions_sweep()  # 32: expire BEFORE validating the session id
+        session_id = self.headers.get("Mcp-Session-Id")
+        if not session_id or session_id not in _SESSIONS:
+            self._framed(404, b'{"jsonrpc":"2.0","id":null,"error":{"code":-32001,"message":"Unknown session"}}', origin)
+            return
+        sess = _SESSIONS[session_id]
+        self.send_response(200)
+        self._cors(origin)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "keep-alive")
+        self.end_headers()
+        # Fresh streams start at the END of the message buffer: POST already
+        # delivered its responses synchronously, so replaying them here would
+        # duplicate. Only notifications pushed after connect are streamed.
+        idx = len(sess.messages)
+        with _SSE_LOCK:
+            SSE_CLIENTS.append(("push", self.wfile))
+        try:
+            self.wfile.write(b": keep-alive\n\n")
+            self.wfile.flush()
+            # bounded server-side loop: 50 x 3s = ~150s max idle per GET
+            for _ in range(50):
+                sess.last_seen = time.time()
+                _sessions_sweep()
+                with _SESSIONS_LOCK:
+                    fresh = sess.messages[idx:]
+                    idx += len(fresh)
+                if fresh:
+                    for m in fresh:
+                        self.wfile.write(f"event: message\ndata: {json.dumps(m, ensure_ascii=False)}\n\n".encode("utf-8"))
+                    self.wfile.flush()
+                    continue
+                if sess.new_event.wait(timeout=3.0):
+                    sess.new_event.clear()
+                # stay registered while heartbeating — the watcher pushes to
+                # SSE_CLIENTS only (33); never unregister a live stream here.
+                self.wfile.write(b": keep-alive\n\n")
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+        finally:
+            with _SSE_LOCK:
+                try:
+                    SSE_CLIENTS.remove(("push", self.wfile))
+                except ValueError:
+                    pass
+
+    # ---- DELETE: close session (and any open SSE stream riding it) ----
+    def do_DELETE(self):
+        _sessions_sweep()  # 32: expire stale entries before validation
+        session_id = self.headers.get("Mcp-Session-Id")
+        with _SESSIONS_LOCK:
+            existed = _SESSIONS.pop(session_id, None) is not None if session_id else False
+        if existed:
+            with _SSE_LOCK:
+                for entry in list(SSE_CLIENTS):
+                    w = entry[1]
+                    try:
+                        w.write(b"event: close\ndata: {}\n\n")
+                        w.flush()
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        pass
+                    try:
+                        SSE_CLIENTS.remove(entry)
+                    except ValueError:
+                        pass
+        self.send_response(200 if existed else 404)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, *a):
+        pass
+
+
+def payload_is_batch(payload):
+    return isinstance(payload, list)
+
+
+def _history_watch_dir() -> Path:
+    # 35: watch the SAME dir resource reads use — PULSE_HISTORY_DIR redirect
+    # must redirect the watcher too, or external archive changes go unnotified.
+    override = os.environ.get("PULSE_HISTORY_DIR")
+    return Path(override).expanduser().resolve() if override else (OUTPUT_DIR / "history").resolve()
+
+
+def _sweep_history_for_push() -> None:
+    """Archive dir watcher (JS parity): mtime:size identity detects additions
+    AND replacements (pruning keeps 15 — count-based watching goes blind).
+    On change — including the last archive being DELETED (36: an empty
+    snapshot still differs from a populated one) — push
+    notifications/resources/updated to every SSE client."""
+    hist = _history_watch_dir()
+    try:
+        files = sorted(p for p in hist.iterdir()
+                       if p.name.startswith("trend-") and p.name.endswith(".json"))
+        snapshot = {}
+        for f in files:
+            try:
+                st = f.stat()
+                snapshot[f.name] = f"{st.st_mtime_ns}:{st.st_size}"
+            except OSError:
+                pass  # raced a delete
+        global _HISTORY_SNAPSHOT
+        if _HISTORY_SNAPSHOT is not None and snapshot != _HISTORY_SNAPSHOT:
+            # 36: any transition counts — grow, replace, shrink-to-empty.
+            note = {"jsonrpc": "2.0", "method": "notifications/resources/updated",
+                    "params": {"uri": "pulse://runs/latest"}}
+            payload = f"event: message\ndata: {json.dumps(note, ensure_ascii=False)}\n\n".encode("utf-8")
+            with _SSE_LOCK:
+                dead = []
+                for entry in SSE_CLIENTS:
+                    w = entry[1]
+                    try:
+                        w.write(payload)
+                        w.flush()
+                    except (BrokenPipeError, ConnectionResetError, OSError):
+                        dead.append(entry)
+                for d in dead:
+                    try:
+                        SSE_CLIENTS.remove(d)
+                    except ValueError:
+                        pass
+        _HISTORY_SNAPSHOT = snapshot
+    except OSError:
+        pass  # history dir absent yet
+
+
+_HISTORY_SNAPSHOT = None
+
+
+def run_http(port: int) -> None:
+    global _HISTORY_SNAPSHOT
+    import threading as _t
+    srv = ThreadingHTTPServer(("127.0.0.1", port), _McpHttpHandler)
+    # 30: loopback bind → localhost browser origins stay trusted; a future
+    # non-loopback bind must set the allowlist env for any browser origin.
+    globals()["_LOOPBACK_BIND"] = True
+    print(f"pulse-mcp: HTTP transport on http://127.0.0.1:{port} (SSE: GET, close: DELETE)", file=sys.stderr, flush=True)
+    watcher_stop = _t.Event()
+
+    def _watch():
+        while not watcher_stop.wait(timeout=2.0):
+            _sweep_history_for_push()
+
+    _t.Thread(target=_watch, daemon=True).start()
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        watcher_stop.set()
+
+
 def main():
+    argv = sys.argv[1:]
+    wants_http = "--http" in argv or os.environ.get("PULSE_MCP_HTTP_PORT")
+    if wants_http:
+        port = None
+        if "--port" in argv:
+            i = argv.index("--port")
+            if i + 1 < len(argv):
+                port = int(argv[i + 1])
+        port = port or int(os.environ.get("PULSE_MCP_HTTP_PORT") or 7860)
+        run_http(port)
+        return
     for line in sys.stdin:
         line = line.strip()
         if not line:
