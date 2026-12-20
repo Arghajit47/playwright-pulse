@@ -1,45 +1,19 @@
-# Snyk policy: suppress Snyk Code findings that are by-design for this codebase.
-# Rationale summary (one per rule, applies to every path below):
+# Snyk policy — Open Source (package.json) only.
+# IMPORTANT: the `ignore:` block in a .snyk policy applies to Snyk Open Source,
+# Container and IaC findings — NOT to Snyk Code (SAST). Snyk Code findings are
+# suppressed with per-site inline `snyk:ignore=<rule-id>` comments instead;
+# the Code-finding rationale lives at the finding site (see
+# scripts/pulse-mcp-server.mjs, startHttpServer) — loopback-only bind,
+# local MCP transport by design.
 #
-# javascript/PT (Path Traversal, NOTE level): every flagged site is a CLI tool
-#   reading the operator-specified report/config path (--pulse-report,
-#   --outputDir, PULSE_REPORT_DIR...). "Traversal" of an absolute path the
-#   operator asked for IS the feature; these CLIs run in CI sandboxes with no
-#   web context, no session, and no untrusted input source. The remote-attack
-#   class Snyk models (attacker-controlled filename) does not exist here.
-#
-# javascript/HttpToHttps: the MCP streamable-HTTP listener binds 127.0.0.1
-#   exclusively (loopback); traffic never leaves the machine, and local MCP
-#   clients speak plain http by design. The inline comment at the call site
-#   carries the same rationale (belt and braces: policy + per-site comment).
-#
-# Open Source (package.json): node-fetch@3.3.2 SNYK-JS-NODEFETCH-23982455
-#   (low, CVSS 2.3, disclosed 2026-12-07) has NO fix upstream
-#   (node-fetch#1863). Tracked for removal with the next dependency refresh;
-#   the affected API surface (URL comparison) is not security-relevant for
-#   this tool's fixed provider hostnames.
+# Open Source: node-fetch@3.3.2 SNYK-JS-NODEFETCH-23982455 (low, CVSS 2.3,
+# disclosed 2026-12-07) has NO fix upstream (node-fetch#1863). Tracked for
+# removal at the next dependency refresh; the affected surface (URL string
+# comparison) is not security-relevant for this tool's fixed provider
+# hostnames.
 version: v1.25.0
 ignore:
   "SNYK-JS-NODEFETCH-23982455":
     - "*":
         reason: "Upstream: no fix available (node-fetch#1863); low/CVSS 2.3; fixed provider hostlist only; tracked for removal at next dep refresh"
         expires: "2027-06-30T00:00:00.000Z"
-  "javascript/PT":
-    - "scripts/pulse-gate.mjs":
-        reason: "CLI reads operator-specified config/report paths by design; no untrusted input source"
-    - "scripts/pulse-notify.mjs":
-        reason: "CLI reads operator-specified report path by design; no untrusted input source"
-    - "scripts/pulse-mcp-server.mjs":
-        reason: "MCP server serves only the locally-resolved report dir; no untrusted input source"
-  "javascript/HttpToHttps":
-    - "scripts/pulse-mcp-server.mjs":
-        reason: "Loopback-only bind 127.0.0.1; local MCP transport by design"
-  "py/http_insecure":
-    - "src/pytest_pulse/mcp_server.py":
-        reason: "Loopback-only bind 127.0.0.1; local MCP transport by design"
-  "py/path-traversal":
-    - "src/pytest_pulse/*":
-        reason: "CLI reads operator-specified report paths by design; no untrusted input source"
-
-# Language: this policy is loaded automatically by Snyk CLI, Snyk
-# GitHub App PR-checks and the Dashboard — one file covers all three.

@@ -43,6 +43,20 @@ function argValue(flag) {
 }
 const has = (f) => args.includes(f);
 
+/** URL for diagnostics: scheme+host+path only — no query string (may carry
+ * a token) and no userinfo (may carry user:pass). Never log the raw URL. */
+function urlForDiag(url) {
+  try {
+    const u = new URL(url);
+    u.username = "";
+    u.password = "";
+    u.search = "";
+    return String(u);
+  } catch {
+    return "(unparsable URL)";
+  }
+}
+
 /** Outbound JSON request via native fetch (Node ≥18) so provider URLs never
  * touch a child-process argv — Snyk Code's IndirectCommandInjection taint
  * (CLI arg → execFileSync) is structurally impossible here. Timeout honored
@@ -53,20 +67,32 @@ async function curlJson(url, opts = {}) {
   try {
     res = await fetch(url, {
       method: opts.method || "GET",
-      headers: { Accept: "application/vnd.github+json", ...(opts.headers || {}) },
+      headers: {
+        Accept: "application/vnd.github+json",
+        // JSON.stringify above sends a body as text/plain by default; the
+        // three providers require application/json for write calls (GitLab
+        // 400s otherwise). Bodyless GETs stay undeclared.
+        ...(opts.body !== undefined ? { "Content-Type": "application/json" } : {}),
+        ...(opts.headers || {}),
+      },
       body: opts.body === undefined ? undefined : JSON.stringify(opts.body),
+      // redirect:"error" — curl never followed redirects; follow one would
+      // re-POST (or GET) the payload at a redirected origin AND forward the
+      // provider token headers there. Fail loudly instead.
+      redirect: "error",
       signal: AbortSignal.timeout(60_000),
     });
   } catch (e) {
-    // AbortSignal.timeout surfaces as TimeoutError; network/TLS as the cause chain.
-    throw new Error(`${opts.method || "GET"} ${url.split("?")[0]} failed: ${e?.name || "network error"}`);
+    // TimeoutError = AbortSignal.timeout; TypeError("unexpected redirect") =
+    // redirect:"error"; others = network/TLS.
+    throw new Error(`${opts.method || "GET"} ${urlForDiag(url)} failed: ${e?.name || "network error"}`);
   }
   const text = await res.text();
   let parsed = {};
   try { parsed = text ? JSON.parse(text) : {}; } catch { parsed = { _raw: text.slice(0, 200) }; }
   if (!res.ok) {
     const detail = parsed?.message ? ` — ${parsed.message}` : "";
-    throw new Error(`API ${res.status}${detail} (${opts.method || "GET"} ${url.split("?")[0]})`);
+    throw new Error(`API ${res.status}${detail} (${opts.method || "GET"} ${urlForDiag(url)})`);
   }
   return parsed;
 }
@@ -382,6 +408,9 @@ async function doWebhook(dir) {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
+      // redirect:"error" — curl never followed redirects; a 302→login-page
+      // follow would report false success without delivering. Fail loudly.
+      redirect: "error",
       signal: AbortSignal.timeout(30_000),
     });
   } catch (e) {

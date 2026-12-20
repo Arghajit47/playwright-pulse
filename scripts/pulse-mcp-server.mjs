@@ -2227,7 +2227,7 @@ async function startHttpServer(port) {
   // Deliberate plaintext LOOPBACK-only transport: server.listen() below binds
   // 127.0.0.1 exclusively, so traffic never leaves the machine; TLS here would
   // break every local MCP client that speaks plain http to 127.0.0.1.
-  // snyk:ignore=HttpToHttps: loopback-only bind (127.0.0.1) below; local transport by design, remote exposure prevented by the bind rather than TLS
+  // snyk:ignore=javascript/HttpToHttps: loopback-only bind (127.0.0.1) below; local MCP transport by design, remote exposure prevented by the bind rather than TLS
   const server = http.createServer((req, res) => {
     // MCP clients may run in browsers; keep CORS permissive, verbs explicit.
     // 1848: browser-origin validation — a browser page reaching this endpoint
